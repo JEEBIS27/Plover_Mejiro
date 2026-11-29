@@ -512,7 +512,7 @@ class ParticleTests(unittest.TestCase):
     def test_abstract_attached_and_separate_particles_agree(self):
         for stem in ("K-T", "SKN-N", "K-KAU", "T-ST", "N-N", "TN-STIA",
                      "SK-KAU", "SK-NAU", "K-NAU", "KY-NAU",
-                     "-SKNAU*", "-TAU*", "K-STN*", "Y-STN*", "S-NA"):
+                     "SK-SKNAU*", "SK-TAU*", "K-STN*", "Y-STN*", "S-NA"):
             for left, rights in (("ntk", PARTICLE_KEY_LIST), ("k", ("k", "nk"))):
                 for right in rights:
                     with self.subTest(stem=stem, left=left, right=right):
@@ -526,7 +526,7 @@ class ParticleTests(unittest.TestCase):
 
     def test_abstract_places_and_modifiers(self):
         for raw, expected in (("Kntk-KAU", "ここへ"), ("Kntk-Tk", "ことへの"),
-                              ("Nntk-Nk", "なにかの"), ("-TAU*", "あのところ"),
+                              ("Nntk-Nk", "なにかの"), ("SK-TAU*", "あのところ"),
                               ("K-STN*", "この")):
             with self.subTest(stroke=raw):
                 self.make_engine()

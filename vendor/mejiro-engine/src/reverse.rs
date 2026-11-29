@@ -3,8 +3,8 @@
 //! runtime dictionary overlays and state carried across strokes.
 use crate::tables::{
     ABSTRACT_MAP, ABSTRACT_MAP_LEFT, ABSTRACT_MAP_RIGHT, CONSONANTS, DEMONSTRATIVES,
-    EXCEPTION_KANA, MINOR_DIPHTHONGS, PARTICLE_KEY_LIST, VERB_MAP, demonstrative_direct,
-    demonstrative_left,
+    EXCEPTION_KANA, FIXED_ENDINGS, MINOR_DIPHTHONGS, PARTICLE_KEY_LIST, VERB_MAP,
+    demonstrative_direct, demonstrative_left,
 };
 use crate::{Request, RuleKind, RuleStore, State, Stroke, translate_with_rules};
 use std::collections::BTreeSet;
@@ -227,10 +227,23 @@ fn seeds(target: &str, rules: &RuleStore) -> Vec<(String, Kind)> {
         if let Some((l, r)) = key.split_once('-') {
             for lp in PARTICLE_KEY_LIST {
                 for rp in PARTICLE_KEY_LIST {
+                    if r.is_empty() {
+                        raw.insert(std::format!("{l}{lp}-TN{rp}"));
+                        raw.insert(std::format!("{l}{lp}-SN{rp}"));
+                    }
                     raw.insert(std::format!("{l}{lp}-{r}{rp}"));
                     raw.insert(std::format!("{l}{lp}-{r}{rp}*"));
                 }
             }
+        }
+    }
+    for (key, _) in FIXED_ENDINGS {
+        raw.insert((*key).into());
+    }
+    for left in ["", "n", "Nn", "NAn"] {
+        for thumb in PARTICLE_KEY_LIST {
+            raw.insert(std::format!("{left}-TN{thumb}"));
+            raw.insert(std::format!("{left}-SN{thumb}"));
         }
     }
     let demonstrative_left_keys: Vec<_> = DEMONSTRATIVES
@@ -337,6 +350,19 @@ fn classify(raw: &str, rules: &RuleStore) -> Kind {
     };
     let l = s.left;
     let r = s.right;
+    if FIXED_ENDINGS.iter().any(|(key, _)| *key == raw) {
+        return Kind::General;
+    }
+    if r.vowel.is_empty()
+        && matches!(r.consonant, "TN" | "SN")
+        && let Ok(analysis) = crate::ime::analyze(raw, State::default(), false, rules)
+        && analysis
+            .segments()
+            .iter()
+            .any(|s| s.kind == crate::ime::SegmentKind::Copula)
+    {
+        return Kind::General;
+    }
     if l.consonant.is_empty() && l.vowel.is_empty() && r.consonant.is_empty() && r.vowel.is_empty()
     {
         return Kind::Particle;
@@ -405,10 +431,66 @@ fn output_segments(
             lemma: None
         }];
     }
+    let split = |middle, lemma| {
+        std::vec![
+            Segment {
+                start,
+                end: middle,
+                kind,
+                lemma
+            },
+            Segment {
+                start: middle,
+                end,
+                kind: Kind::Particle,
+                lemma: None
+            }
+        ]
+    };
+    if kind == Kind::General
+        && let Ok(stroke) = Stroke::parse(raw)
+        && stroke.right.vowel.is_empty()
+        && matches!(stroke.right.consonant, "TN" | "SN")
+        && let Ok(analysis) = crate::ime::analyze(raw, state, false, rules)
+        && analysis
+            .segments()
+            .iter()
+            .any(|s| s.kind == crate::ime::SegmentKind::Copula)
+    {
+        return analysis
+            .segments()
+            .iter()
+            .map(|piece| {
+                use crate::ime::SegmentKind;
+                Segment {
+                    start: start + body[..piece.start].chars().count(),
+                    end: start + body[..piece.end].chars().count(),
+                    kind: match piece.kind {
+                        SegmentKind::GeneralAbbreviation => Kind::General,
+                        SegmentKind::Particle | SegmentKind::Copula => Kind::Particle,
+                        _ => Kind::Basic,
+                    },
+                    lemma: None,
+                }
+            })
+            .collect();
+    }
     let mut lemma = None;
     if let Ok(stroke) = Stroke::parse(raw)
         && (!stroke.left.particle.is_empty() || !stroke.right.particle.is_empty())
     {
+        if kind == Kind::General
+            && let Ok(analysis) = crate::ime::analyze(raw, state, false, rules)
+            && let [word, suffix] = analysis.segments()
+            && word.kind == crate::ime::SegmentKind::GeneralAbbreviation
+            && matches!(
+                suffix.kind,
+                crate::ime::SegmentKind::Particle | crate::ime::SegmentKind::Copula
+            )
+        {
+            let middle = start + analysis.canonical_text.as_str()[..word.end].chars().count();
+            return split(middle, None);
+        }
         let plain = std::format!(
             "{}{}-{}{}{}",
             stroke.left.consonant,
@@ -424,20 +506,7 @@ fn output_segments(
             }
             if !base.is_empty() && body.starts_with(base) && base.len() < body.len() {
                 let middle = start + base.chars().count();
-                return std::vec![
-                    Segment {
-                        start,
-                        end: middle,
-                        kind,
-                        lemma
-                    },
-                    Segment {
-                        start: middle,
-                        end,
-                        kind: Kind::Particle,
-                        lemma: None
-                    }
-                ];
+                return split(middle, lemma);
             }
         }
     }
@@ -562,48 +631,58 @@ fn search(
         }
     }
     found.sort_by(|a, b| {
-        let score = |c: &Candidate| -> (usize, usize, usize, usize, String) {
-            let mismatch = grammar
-                .iter()
-                .filter(|g| {
-                    !c.segments.iter().any(|s| {
-                        s.kind == g.kind
-                            && s.start == g.start
-                            && s.end == g.end
-                            && g.lemma
-                                .as_ref()
-                                .is_none_or(|lemma| s.lemma.as_ref() == Some(lemma))
+        let score =
+            |c: &Candidate| -> (usize, usize, usize, usize, std::cmp::Reverse<usize>, String) {
+                let mismatch = grammar
+                    .iter()
+                    .filter(|g| {
+                        !c.segments.iter().any(|s| {
+                            s.kind == g.kind
+                                && s.start == g.start
+                                && s.end == g.end
+                                && g.lemma
+                                    .as_ref()
+                                    .is_none_or(|lemma| s.lemma.as_ref() == Some(lemma))
+                        })
                     })
-                })
-                .count();
-            let plain = c
-                .segments
-                .iter()
-                .filter(|s| matches!(s.kind, Kind::Basic | Kind::Minor))
-                .count();
-            let decoration = c
-                .strokes
-                .bytes()
-                .filter(|b| matches!(b, b'*' | b'#'))
-                .count();
-            if basic_only {
-                (
-                    c.stroke_count,
-                    mismatch,
-                    plain,
-                    decoration,
-                    c.strokes.clone(),
-                )
-            } else {
-                (
-                    mismatch,
-                    c.stroke_count,
-                    plain,
-                    decoration,
-                    c.strokes.clone(),
-                )
-            }
-        };
+                    .count();
+                let plain = c
+                    .segments
+                    .iter()
+                    .filter(|s| matches!(s.kind, Kind::Basic | Kind::Minor))
+                    .count();
+                let decoration = c
+                    .strokes
+                    .bytes()
+                    .filter(|b| matches!(b, b'*' | b'#'))
+                    .count();
+                // Prefer the established particle when fixed kana spells it too.
+                let particles = std::cmp::Reverse(
+                    c.segments
+                        .iter()
+                        .filter(|s| s.kind == Kind::Particle)
+                        .count(),
+                );
+                if basic_only {
+                    (
+                        c.stroke_count,
+                        mismatch,
+                        plain,
+                        decoration,
+                        particles,
+                        c.strokes.clone(),
+                    )
+                } else {
+                    (
+                        mismatch,
+                        c.stroke_count,
+                        plain,
+                        decoration,
+                        particles,
+                        c.strokes.clone(),
+                    )
+                }
+            };
         score(a).cmp(&score(b))
     });
     found.dedup_by(|a, b| a.strokes == b.strokes);
@@ -703,6 +782,24 @@ mod tests {
                     lemma: None
                 },
             ]
+        );
+    }
+    #[test]
+    fn inflected_abbreviation_uses_the_emitted_word_boundary() {
+        let parts = output_segments(
+            "TN-k",
+            Kind::General,
+            "だが",
+            State::default(),
+            &RuleStore::new(),
+            3,
+        );
+        assert_eq!(
+            parts
+                .iter()
+                .map(|s| (s.start, s.end, s.kind))
+                .collect::<Vec<_>>(),
+            [(3, 4, Kind::General), (4, 5, Kind::Particle)]
         );
     }
     #[test]
