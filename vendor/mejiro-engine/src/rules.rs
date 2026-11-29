@@ -181,7 +181,12 @@ fn verb_context(left: &str, right: &str, desu: bool) -> Context {
         Context::Incomplete
     }
 }
-fn abstract_word(s: &Stroke<'_>, key: &str, rules: &RuleStore) -> Result<Option<(Text, Context)>> {
+fn general_abbreviation(
+    s: &Stroke<'_>,
+    key: &str,
+    rules: &RuleStore,
+    trace: &mut Option<&mut Trace>,
+) -> Result<Option<Output>> {
     let full = small_key(&[key, if s.star { "*" } else { "" }])?;
     let lk = small_key(&[s.left.consonant, s.left.vowel])?;
     let rk = small_key(&[s.right.consonant, s.right.vowel])?;
@@ -220,6 +225,10 @@ fn abstract_word(s: &Stroke<'_>, key: &str, rules: &RuleStore) -> Result<Option<
         } else {
             get(ABSTRACT_MAP_RIGHT, rk.as_str()).copied()
         };
+        // The built-in combination would hide the explicitly spelled 類する.
+        if left.is_none() && right.is_none() && lk.as_str() == "STIU" && rk.as_str() == "STN" {
+            return Ok(None);
+        }
         if let (Some(l), Some(r)) = (left_word, right_word) {
             let l = match (l, r) {
                 ("なんの", "の") => "なんな",
@@ -269,44 +278,176 @@ fn abstract_word(s: &Stroke<'_>, key: &str, rules: &RuleStore) -> Result<Option<
                 Context::Noun
             }
         });
-    Ok(Some((word, context)))
+    let p = particle(s.left.particle, s.right.particle, context)?;
+    // Use the resolved particle, since the same thumb keys can also produce な or のが.
+    let suffix = p.text.as_str().trim_end_matches('、');
+    let reading = if builtin.is_some() {
+        match key {
+            "N-" if suffix.starts_with(['の', 'で', 'か']) || !p.operations().is_empty() => {
+                "なん"
+            }
+            "S-" if suffix == "も" => "すら",
+            "STK-" if suffix.starts_with('を') => "さま",
+            "TK-" if suffix == "な" => "ふう",
+            "TKN-" if suffix == "も" => "べく",
+            "TN-" if suffix == "が" => "だ",
+            _ => word.as_str(),
+        }
+    } else {
+        word.as_str()
+    };
+    let mut output = Output::new();
+    output.context = attached_context(s.left.particle, s.right.particle, &p, context);
+    output.push_text(reading)?;
+    ime::mark(
+        trace,
+        0,
+        reading.len(),
+        Kind::GeneralAbbreviation,
+        context,
+        None,
+    )?;
+    append_attached(&mut output, &p)?;
+    ime::mark(
+        trace,
+        reading.len(),
+        output.text.as_str().len(),
+        if p.operations().is_empty() {
+            Kind::Particle
+        } else {
+            Kind::Copula
+        },
+        p.context,
+        None,
+    )?;
+    Ok(Some(output))
 }
 
-fn desu_prefix(s: &Stroke<'_>, context: Context, rules: &RuleStore) -> Result<Option<Text>> {
-    if s.right.consonant != "TN" || !s.right.vowel.is_empty() {
+fn abbreviation_predicate(
+    s: &Stroke<'_>,
+    context: Context,
+    rules: &RuleStore,
+    trace: &mut Option<&mut Trace>,
+) -> Result<Option<Output>> {
+    let r = s.right;
+    if !r.vowel.is_empty() {
         return Ok(None);
     }
+    let (suffix, desu) = match r.consonant {
+        "TN" => (value(DESU, r.particle), true),
+        "SN" if !s.star => {
+            let Some(suffix) = get(JA_NAI, r.particle).copied() else {
+                return Ok(None);
+            };
+            (suffix, false)
+        }
+        _ => return Ok(None),
+    };
     let l = s.left;
     let cv = small_key(&[l.consonant, l.vowel])?;
-    if cv.as_str().is_empty() && !l.particle.is_empty() {
-        let word = if l.particle == "ntk" {
-            choose_he(context, "")
-        } else {
-            L_PARTICLE[particle_index(l.particle)]
+    let cv = cv.as_str();
+    let mut output = Output::new();
+    output.context = if desu {
+        verb_context(l.particle, r.particle, true)
+    } else if matches!(r.particle, "" | "t") {
+        Context::Nominalizable
+    } else {
+        Context::Incomplete
+    };
+
+    if !s.star && matches!((cv, l.particle), ("", "n") | ("N", "n") | ("NA", "n")) {
+        let (prefix, kind) = match cv {
+            "" => ("ん", Kind::Particle),
+            "N" => ("なん", Kind::Particle),
+            _ => ("なん", Kind::Sound),
         };
-        return Ok(Some(Text::of(word)?));
+        push_predicate_segment(&mut output, trace, prefix, kind, Context::Incomplete)?;
+    } else if cv.is_empty() {
+        if !desu && !l.particle.is_empty() || desu && l.particle.is_empty() {
+            return Ok(None);
+        }
+        if !l.particle.is_empty() {
+            let prefix = if l.particle == "ntk" {
+                choose_he(context, "")
+            } else {
+                L_PARTICLE[particle_index(l.particle)]
+            };
+            push_predicate_segment(&mut output, trace, prefix, Kind::Particle, context)?;
+        }
+    } else {
+        if s.star && !l.particle.is_empty() {
+            return Ok(None);
+        }
+        let (kind, key, builtin) = if s.star {
+            (RuleKind::GeneralRight, Text::of(cv)?, ABSTRACT_MAP_RIGHT)
+        } else {
+            (RuleKind::General, small_key(&[cv, "-"])?, ABSTRACT_MAP)
+        };
+        let (word, lexical_context) = if let Some(entry) = rules.find(kind, key.as_str()) {
+            if entry.hidden {
+                return Ok(None);
+            }
+            (entry.value.as_str(), entry.context)
+        } else if let Some(word) = get(builtin, key.as_str()).copied() {
+            (word, Context::Noun)
+        } else {
+            return Ok(None);
+        };
+        if !s.star {
+            let prefix = match l.particle {
+                "t" | "nt" => "って",
+                "k" | "nk" => "いう",
+                "tk" | "ntk" => "っていう",
+                _ => "",
+            };
+            push_predicate_segment(
+                &mut output,
+                trace,
+                prefix,
+                Kind::Particle,
+                Context::Incomplete,
+            )?;
+        }
+        let reading = if word == "なに" { "なん" } else { word };
+        push_predicate_segment(
+            &mut output,
+            trace,
+            reading,
+            Kind::GeneralAbbreviation,
+            lexical_context,
+        )?;
+        if !s.star && l.particle.contains('n') {
+            push_predicate_segment(
+                &mut output,
+                trace,
+                "なん",
+                Kind::Particle,
+                Context::Incomplete,
+            )?;
+        }
     }
-    if !l.particle.is_empty() {
-        return Ok(None);
-    }
-    let (kind, key) = if s.star {
-        (RuleKind::GeneralRight, cv)
-    } else {
-        (RuleKind::General, small_key(&[cv.as_str(), "-"])?)
-    };
-    let builtin = if s.star {
-        ABSTRACT_MAP_RIGHT
-    } else {
-        ABSTRACT_MAP
-    };
-    let word = if let Some(entry) = rules.find(kind, key.as_str()) {
-        (!entry.hidden).then_some(entry.value.as_str())
-    } else {
-        get(builtin, key.as_str()).copied()
-    };
-    // 「何」は「です」の活用形に接続するとき「なん」と読む。
-    word.map(|word| Text::of(if word == "なに" { "なん" } else { word }))
-        .transpose()
+    let predicate_context = output.context;
+    push_predicate_segment(&mut output, trace, suffix, Kind::Copula, predicate_context)?;
+    Ok(Some(output))
+}
+
+fn push_predicate_segment(
+    output: &mut Output,
+    trace: &mut Option<&mut Trace>,
+    text: &str,
+    kind: Kind,
+    context: Context,
+) -> Result<()> {
+    let start = output.text.as_str().len();
+    output.push_text(text)?;
+    ime::mark(
+        trace,
+        start,
+        output.text.as_str().len(),
+        kind,
+        context,
+        None,
+    )
 }
 fn conjugate(
     row: &[(&str, &[&str])],
@@ -414,6 +555,40 @@ fn observed_registered(
     let boundary = text.as_str().starts_with(stem).then_some(stem.len());
     observed_verb(text, class, boundary, i, trace)
 }
+fn observed_builtin_verb(
+    key: &str,
+    entry: &[&str],
+    i: usize,
+    suffix: &str,
+    trace: &mut Option<&mut Trace>,
+) -> Result<Text> {
+    if !matches!(key, "SAU-" | "TNAU-") {
+        return observed_registered(entry[0], entry[1], i, suffix, trace);
+    }
+    let stem = if key == "SAU-" && suffix == "て" && i == 6 {
+        "そ"
+    } else {
+        entry[0]
+    };
+    observed_fixed_suru(stem, i, suffix, trace)
+}
+fn observed_fixed_suru(
+    stem: &str,
+    i: usize,
+    suffix: &str,
+    trace: &mut Option<&mut Trace>,
+) -> Result<Text> {
+    let text = join(&[stem, SAHEN_LIST[i], suffix])?;
+    ime::mark(
+        trace,
+        0,
+        text.as_str().len(),
+        Kind::FixedKana,
+        Context::Unknown,
+        None,
+    )?;
+    Ok(text)
+}
 fn verb(
     s: &Stroke<'_>,
     key: &str,
@@ -505,7 +680,7 @@ fn verb(
         return Ok(Text::new());
     }
     if let Some((_, entry)) = VERB_MAP.iter().find(|(stroke, _)| *stroke == key) {
-        return observed_registered(entry[0], entry[1], i, suffix, trace);
+        return observed_builtin_verb(key, entry, i, suffix, trace);
     }
     if s.right.vowel == "IU" && s.right.consonant.is_empty() {
         let tail = conjugate(CONJUGATE_GODAN_MAP, "w", i, suffix, false)?;
@@ -518,6 +693,9 @@ fn verb(
         );
     }
     if right.is_empty() {
+        if matches!(key, "KIAU-" | "SIAU-" | "TNIAU-") {
+            return observed_fixed_suru(left, i, suffix, trace);
+        }
         return observed_verb(
             join(&[left, SAHEN_LIST[i], suffix])?,
             Some(Class::Suru),
@@ -869,6 +1047,23 @@ fn convert(
         )?;
         return Ok(output);
     }
+    if let Some(ending) = get(FIXED_ENDINGS, raw).copied() {
+        output.push_text(ending)?;
+        output.context = match ending {
+            "しい" => Context::Nominalizable,
+            "な" | "ね" | "よ" | "しく" | "ば" => Context::Incomplete,
+            _ => Context::Noun,
+        };
+        ime::mark(
+            trace,
+            0,
+            ending.len(),
+            Kind::FixedKana,
+            output.context,
+            None,
+        )?;
+        return Ok(output);
+    }
     let no_kana = l.consonant.is_empty()
         && l.vowel.is_empty()
         && r.consonant.is_empty()
@@ -888,57 +1083,11 @@ fn convert(
         }
     }
     let key = s.kana_key()?;
-    if let Some((word, base)) = abstract_word(s, key.as_str(), rules)? {
-        let p = particle(l.particle, r.particle, base)?;
-        output.context = attached_context(l.particle, r.particle, &p, base);
-        output.push_text(word.as_str())?;
-        ime::mark(
-            trace,
-            0,
-            word.as_str().len(),
-            Kind::GeneralAbbreviation,
-            base,
-            None,
-        )?;
-        append_attached(&mut output, &p)?;
-        ime::mark(
-            trace,
-            word.as_str().len(),
-            output.text.as_str().len(),
-            if p.operations().is_empty() {
-                Kind::Particle
-            } else {
-                Kind::Copula
-            },
-            p.context,
-            None,
-        )?;
-        return Ok(output);
+    if let Some(abbreviation) = general_abbreviation(s, key.as_str(), rules, trace)? {
+        return Ok(abbreviation);
     }
-    if let Some(prefix) = desu_prefix(s, context, rules)? {
-        output.text = join(&[prefix.as_str(), value(DESU, r.particle)])?;
-        output.context = verb_context(l.particle, r.particle, true);
-        ime::mark(
-            trace,
-            0,
-            prefix.as_str().len(),
-            if l.consonant.is_empty() && l.vowel.is_empty() {
-                Kind::Particle
-            } else {
-                Kind::GeneralAbbreviation
-            },
-            context,
-            None,
-        )?;
-        ime::mark(
-            trace,
-            prefix.as_str().len(),
-            output.text.as_str().len(),
-            Kind::Copula,
-            output.context,
-            None,
-        )?;
-        return Ok(output);
+    if let Some(predicate) = abbreviation_predicate(s, context, rules, trace)? {
+        return Ok(predicate);
     }
     let lk = base_kana(l.consonant, l.vowel, None, lv)?;
     let rk = base_kana(r.consonant, r.vowel, None, rv)?;
@@ -1121,6 +1270,7 @@ fn one_hand(
                         RuleKind::GeneralLeft,
                         get(ABSTRACT_MAP_LEFT, cv.as_str())
                             .copied()
+                            .filter(|_| cv.as_str() != "STIU")
                             .or_else(|| demonstrative_left(h.consonant, h.vowel)),
                     )
                 })
@@ -1234,7 +1384,7 @@ fn one_hand(
                 )?;
                 class = None;
             } else if let Some(entry) = builtin {
-                output.text = observed_registered(entry[0], entry[1], i, suffix, &mut trace)?;
+                output.text = observed_builtin_verb(key.as_str(), entry, i, suffix, &mut trace)?;
                 class = None;
             } else if h.vowel.is_empty()
                 && !h.consonant.is_empty()

@@ -14,6 +14,7 @@ pub enum SegmentKind {
     Copula,
     UserLiteral,
     CommandLiteral,
+    FixedKana,
     Unknown,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
