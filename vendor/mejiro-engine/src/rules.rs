@@ -181,6 +181,13 @@ fn verb_context(left: &str, right: &str, desu: bool) -> Context {
         Context::Incomplete
     }
 }
+pub(crate) fn fixed_ending(key: &str, s: &Stroke<'_>) -> Option<FixedEnding> {
+    if !s.hyphen || s.hash || s.star {
+        return None;
+    }
+    get(FIXED_ENDINGS, key).copied()
+}
+
 fn general_abbreviation(
     s: &Stroke<'_>,
     key: &str,
@@ -191,6 +198,11 @@ fn general_abbreviation(
     let lk = small_key(&[s.left.consonant, s.left.vowel])?;
     let rk = small_key(&[s.right.consonant, s.right.vowel])?;
     let direct = rules.find(RuleKind::General, full.as_str());
+    let ending = if direct.is_none() {
+        fixed_ending(key, s)
+    } else {
+        None
+    };
     let builtin = if direct.is_none() {
         get(ABSTRACT_MAP, full.as_str()).copied().or_else(|| {
             if s.star {
@@ -207,6 +219,12 @@ fn general_abbreviation(
             Text::of(entry.value.as_str())?,
             entry.value.as_str(),
             Some(entry.context),
+        )
+    } else if let Some(ending) = ending {
+        (
+            Text::of(ending.reading)?,
+            ending.reading,
+            Some(ending.context),
         )
     } else if let Some(word) = builtin {
         (Text::of(word)?, word, None)
@@ -278,7 +296,14 @@ fn general_abbreviation(
                 Context::Noun
             }
         });
-    let p = particle(s.left.particle, s.right.particle, context)?;
+    let (left, right) = (s.left.particle, s.right.particle);
+    // With a right-hand ending, n on the opposite hand selects だ.
+    let (left, right) = if ending.is_some() && matches!((left, right), ("n", "") | ("", "n")) {
+        (right, left)
+    } else {
+        (left, right)
+    };
+    let p = particle(left, right, context)?;
     // Use the resolved particle, since the same thumb keys can also produce な or のが.
     let suffix = p.text.as_str().trim_end_matches('、');
     let reading = if builtin.is_some() {
@@ -296,28 +321,42 @@ fn general_abbreviation(
     } else {
         word.as_str()
     };
+    let copula = !p.operations().is_empty();
+    let nominalize = ending.is_some() && copula;
     let mut output = Output::new();
-    output.context = attached_context(s.left.particle, s.right.particle, &p, context);
+    output.context = if nominalize {
+        Context::Nominalizable
+    } else {
+        attached_context(left, right, &p, context)
+    };
     output.push_text(reading)?;
-    ime::mark(
-        trace,
-        0,
-        reading.len(),
-        Kind::GeneralAbbreviation,
-        context,
-        None,
-    )?;
+    if let Some(ending) = ending {
+        ime::mark_fixed_ending(trace, reading.len(), context, ending.adjective)?;
+    } else {
+        ime::mark(
+            trace,
+            0,
+            reading.len(),
+            Kind::GeneralAbbreviation,
+            context,
+            None,
+        )?;
+    }
+    if nominalize {
+        push_predicate_segment(&mut output, trace, "の", Kind::Particle, Context::Noun)?;
+    }
+    let suffix_start = output.text.as_str().len();
     append_attached(&mut output, &p)?;
     ime::mark(
         trace,
-        reading.len(),
+        suffix_start,
         output.text.as_str().len(),
-        if p.operations().is_empty() {
-            Kind::Particle
+        if copula { Kind::Copula } else { Kind::Particle },
+        if nominalize {
+            output.context
         } else {
-            Kind::Copula
+            p.context
         },
-        p.context,
         None,
     )?;
     Ok(Some(output))
@@ -1043,23 +1082,6 @@ fn convert(
             output.text.as_str().len(),
             Kind::UserLiteral,
             Context::Unknown,
-            None,
-        )?;
-        return Ok(output);
-    }
-    if let Some(ending) = get(FIXED_ENDINGS, raw).copied() {
-        output.push_text(ending)?;
-        output.context = match ending {
-            "しい" => Context::Nominalizable,
-            "な" | "ね" | "よ" | "しく" | "ば" => Context::Incomplete,
-            _ => Context::Noun,
-        };
-        ime::mark(
-            trace,
-            0,
-            ending.len(),
-            Kind::FixedKana,
-            output.context,
             None,
         )?;
         return Ok(output);
