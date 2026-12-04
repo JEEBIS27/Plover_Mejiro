@@ -1,4 +1,5 @@
 use super::*;
+use crate::conjugation::Conjugation;
 use crate::ime::{self, SegmentKind as Kind, Trace, VerbClass as Class, VerbInfo};
 fn particle_index(p: &str) -> usize {
     PARTICLE_KEY_LIST.iter().position(|s| *s == p).unwrap()
@@ -515,45 +516,11 @@ fn conjugate(
     }
     Ok(text)
 }
-fn registered_verb(stem: &str, inflection: &str, i: usize, suffix: &str) -> Result<Text> {
-    if inflection == "k"
-        && let Some(prefix) = stem.strip_suffix('い')
-    {
-        return join(&[prefix, IKU_LIST[i], suffix]);
-    }
-    let special = match (stem, inflection) {
-        ("あ", "r") => return join(&[ARU_LIST[i], suffix]),
-        (_, "sh") => Some(SAHEN_LIST),
-        (_, "kh") => Some(KAHEN_LIST),
-        _ => None,
-    };
-    if let Some(row) = special {
-        return join(&[stem, row[i], suffix]);
-    }
-    let (row, consonant, voiced) = if let Some(c) = inflection.strip_suffix('i') {
-        (CONJUGATE_KAMI_MAP, c, false)
-    } else if let Some(c) = inflection.strip_suffix('e') {
-        (CONJUGATE_SIMO_MAP, c, false)
-    } else {
-        (CONJUGATE_GODAN_MAP, inflection, true)
-    };
-    let tail = conjugate(row, consonant, i, suffix, voiced)?;
-    let text = join(&[stem, tail.as_str()])?;
-    if voiced {
-        let mut text = text;
-        for (from, to) in [
-            ("くださり", "ください"),
-            ("ござり", "ござい"),
-            ("なさり", "なさい"),
-            ("いらっしゃり", "いらっしゃい"),
-            ("おっしゃり", "おっしゃい"),
-        ] {
-            text = replace(text.as_str(), from, to)?;
-        }
-        Ok(text)
-    } else {
-        Ok(text)
-    }
+fn registered_verb(stem: &str, conjugation: Conjugation, i: usize, suffix: &str) -> Result<Text> {
+    let prefix = conjugation
+        .registered_prefix(stem)
+        .ok_or(Error::InvalidStroke)?;
+    conjugation.inflect(prefix, i, suffix)
 }
 fn observed_verb(
     text: Text,
@@ -583,16 +550,17 @@ fn observed_registered(
     suffix: &str,
     trace: &mut Option<&mut Trace>,
 ) -> Result<Text> {
-    let text = registered_verb(stem, row, i, suffix)?;
-    let class = if row == "k" && stem.ends_with('い') {
-        Some(Class::Iku)
-    } else if row == "r" && stem == "あ" {
-        Some(Class::Aru)
+    let conjugation = Conjugation::from_row(row).ok_or(Error::InvalidStroke)?;
+    // Keep the existing bare honorific stroke as the imperative. A
+    // continuative with an attachment (e.g. ながら) still uses form 4.
+    let i = if conjugation.class() == Class::GodanRHonorific && i == 4 && suffix.is_empty() {
+        10
     } else {
-        Class::row(row)
+        i
     };
+    let text = registered_verb(stem, conjugation, i, suffix)?;
     let boundary = text.as_str().starts_with(stem).then_some(stem.len());
-    observed_verb(text, class, boundary, i, trace)
+    observed_verb(text, Some(conjugation.class()), boundary, i, trace)
 }
 fn observed_builtin_verb(
     key: &str,
@@ -624,7 +592,11 @@ fn observed_fixed_suru(
         text.as_str().len(),
         Kind::FixedKana,
         Context::Unknown,
-        None,
+        Some(VerbInfo {
+            class: Some(Class::Suru),
+            stem_bytes: Some(stem.len()),
+            form: i as u8,
+        }),
     )?;
     Ok(text)
 }
@@ -660,24 +632,17 @@ fn verb(
         );
     }
     let special = match key {
-        "I-K" => Some(IKU_LIST),
-        "A-ST" => Some(ARU_LIST),
-        "K-" => Some(KAHEN_LIST),
+        "I-K" => Some(("iku", Some("い".len()))),
+        "A-ST" => Some(("aru", None)),
+        "K-" => Some(("kh", None)),
         _ => None,
     };
-    if let Some(row) = special {
+    if let Some((row, boundary)) = special {
+        let conjugation = Conjugation::from_row(row).ok_or(Error::InvalidStroke)?;
         return observed_verb(
-            join(&[row[i], suffix])?,
-            Some(match key {
-                "I-K" => Class::Iku,
-                "A-ST" => Class::Aru,
-                _ => Class::Kuru,
-            }),
-            if key == "I-K" {
-                Some("い".len())
-            } else {
-                None
-            },
+            conjugation.inflect("", i, suffix)?,
+            Some(conjugation.class()),
+            boundary,
             i,
             trace,
         );
@@ -763,16 +728,8 @@ fn verb(
             trace,
         );
     }
-    let tail = conjugate(CONJUGATE_GODAN_MAP, "r", i, suffix, false)?;
-    let text = join(&[left, right, tail.as_str()])?;
-    let text = replace(text.as_str(), "ござり", "ござい")?;
-    observed_verb(
-        replace(text.as_str(), "なさり", "なさい")?,
-        Some(Class::GodanR),
-        Some(left.len() + right.len()),
-        i,
-        trace,
-    )
+    let stem = join(&[left, right])?;
+    observed_registered(stem.as_str(), "r", i, suffix, trace)
 }
 
 /// A request is classified before expensive kana/verb work. Controls never
@@ -1508,10 +1465,11 @@ mod verb_tests {
             if left.is_empty() || right.is_empty() {
                 continue;
             }
-            let lemma = registered_verb(entry[0], entry[1], 5, "").unwrap();
+            let conjugation = Conjugation::from_row(entry[1]).unwrap();
+            let lemma = registered_verb(entry[0], conjugation, 5, "").unwrap();
             let forms: std::vec::Vec<_> = (0..10)
                 .map(|i| {
-                    let form = registered_verb(entry[0], entry[1], i, "").unwrap();
+                    let form = registered_verb(entry[0], conjugation, i, "").unwrap();
                     std::string::String::from(form.as_str())
                 })
                 .collect();
@@ -1529,17 +1487,12 @@ mod verb_tests {
         for (index, &(key, entry)) in VERB_MAP.iter().enumerate() {
             assert_eq!(entry.len(), 2);
             assert!(!VERB_MAP[..index].iter().any(|(other, _)| *other == key));
-            if matches!(entry[1], "sh" | "kh") {
-                continue;
-            }
-            let (table, consonant) = if let Some(c) = entry[1].strip_suffix('i') {
-                (CONJUGATE_KAMI_MAP, c)
-            } else if let Some(c) = entry[1].strip_suffix('e') {
-                (CONJUGATE_SIMO_MAP, c)
-            } else {
-                (CONJUGATE_GODAN_MAP, entry[1])
-            };
-            assert!(get(table, consonant).is_some(), "invalid row: {key}");
+            assert!(
+                Conjugation::from_row(entry[1])
+                    .and_then(|row| row.registered_prefix(entry[0]))
+                    .is_some(),
+                "invalid row: {key}"
+            );
         }
         for pair in VERB_MAP.windows(2) {
             let a = stroke_order(pair[0].0);

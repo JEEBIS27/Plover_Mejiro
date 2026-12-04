@@ -603,6 +603,8 @@ USERS_MAP = { # ユーザー略語の定義
 
 `SIUn-TKAn*` → 「そういうはなしだった」
 
+両手モードで `-SY` を単独で打つと、固定語尾の「しい」が出ます。表の「さい」は、`*` で合成するときの右手側の読みです。
+
 ---
 ### タイピングモード(Typing Mode)
 
@@ -662,7 +664,7 @@ Windows 64bit用のビルド済みwheelにはRustエンジンのDLLが含まれ�
 3. 次のコマンドでインストールします。wheelのパスは実際にダウンロードしたファイルの絶対パスに置き換えてください。
 
 ```powershell
-.\plover_console.exe -s plover_plugins install --upgrade "C:\Users\ユーザー名\Downloads\mejiro-2.8.1-py3-none-win_amd64.whl"
+.\plover_console.exe -s plover_plugins install --upgrade "C:\Users\ユーザー名\Downloads\mejiro-2.9.1-py3-none-win_amd64.whl"
 ```
 
 4. `Successfully installed` と表示されたら、Ploverを起動します。更新時も新しいwheelで同じ手順を行います。

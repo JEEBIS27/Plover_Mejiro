@@ -35,8 +35,45 @@ pub enum VerbClass {
     Suru,
     Kuru,
     Desu,
+    Yuku,
+    GodanKSokuon,
+    GodanRHonorific,
+    GodanWUonbin,
+    Kureru,
+    SuruSa,
+    Zuru,
 }
 impl VerbClass {
+    pub fn from_name(name: &str) -> Option<Self> {
+        use VerbClass::*;
+        Some(match name {
+            "GodanK" => GodanK,
+            "GodanG" => GodanG,
+            "GodanS" => GodanS,
+            "GodanT" => GodanT,
+            "GodanN" => GodanN,
+            "GodanB" => GodanB,
+            "GodanM" => GodanM,
+            "GodanR" => GodanR,
+            "GodanW" => GodanW,
+            "IchidanUpper" => IchidanUpper,
+            "IchidanLower" => IchidanLower,
+            "Iku" => Iku,
+            "Aru" => Aru,
+            "Suru" => Suru,
+            "Kuru" => Kuru,
+            "Desu" => Desu,
+            "Yuku" => Yuku,
+            "GodanKSokuon" => GodanKSokuon,
+            "GodanRHonorific" => GodanRHonorific,
+            "GodanWUonbin" => GodanWUonbin,
+            "Kureru" => Kureru,
+            "SuruSa" => SuruSa,
+            "Zuru" => Zuru,
+            _ => return None,
+        })
+    }
+
     pub(crate) fn row(row: &str) -> Option<Self> {
         Some(match row {
             "k" => Self::GodanK,

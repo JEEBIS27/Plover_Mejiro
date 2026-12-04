@@ -1,6 +1,7 @@
 //! Allocation-free connection of consecutive Mejiro grammatical strokes.
 use crate::{
     InputMode, Mode, Result, RuleStore, State, Stroke, Text,
+    conjugation::Conjugation,
     ime::{self, AdjectiveEnding, SegmentKind, VerbClass, VerbInfo},
     tables::*,
 };
@@ -13,96 +14,20 @@ struct Verb {
     lemma: Word,
 }
 impl Verb {
-    fn row(class: VerbClass, first: Option<char>) -> Option<&'static [&'static str]> {
-        use VerbClass::*;
-        let (table, key) = match class {
-            GodanK => (CONJUGATE_GODAN_MAP, "k"),
-            GodanG => (CONJUGATE_GODAN_MAP, "g"),
-            GodanS => (CONJUGATE_GODAN_MAP, "s"),
-            GodanT => (CONJUGATE_GODAN_MAP, "t"),
-            GodanN => (CONJUGATE_GODAN_MAP, "n"),
-            GodanB => (CONJUGATE_GODAN_MAP, "b"),
-            GodanM => (CONJUGATE_GODAN_MAP, "m"),
-            GodanR => (CONJUGATE_GODAN_MAP, "r"),
-            GodanW => (CONJUGATE_GODAN_MAP, "w"),
-            IchidanUpper | IchidanLower => {
-                let (kana, table) = if class == IchidanUpper {
-                    ("いきぎしじちぢにひびぴみり", CONJUGATE_KAMI_MAP)
-                } else {
-                    ("えけげせぜてでねへべぺめれ", CONJUGATE_SIMO_MAP)
-                };
-                let keys = [
-                    "w", "k", "g", "s", "z", "t", "d", "n", "h", "b", "p", "m", "r",
-                ];
-                let first = first?;
-                (table, keys[kana.chars().position(|c| c == first)?])
-            }
-            Iku => return Some(IKU_LIST),
-            Aru => return Some(ARU_LIST),
-            Kuru => return Some(KAHEN_LIST),
-            Suru => return Some(SAHEN_LIST),
-            Desu => return None,
-        };
-        crate::get(table, key).copied()
-    }
-
     fn from_stroke(text: &str, info: VerbInfo) -> Option<Self> {
-        use VerbClass::*;
         let class = info.class?;
-        let mut boundary = info.stem_bytes.unwrap_or(0);
-        if class == Iku || (class == Aru && !text.get(boundary..)?.starts_with('あ')) {
-            boundary = boundary.checked_sub("い".len())?;
-        }
-        let tail = text.get(boundary..)?;
-        let forms = Self::row(class, tail.chars().next())?;
-        let base = *forms.get(usize::from(info.form))?;
-        if !tail.starts_with(base)
-            && !(info.form == 4
-                && class == GodanR
-                && honorific_r(&text[..boundary])
-                && tail.starts_with('い'))
-        {
-            return None;
-        }
+        let (conjugation, stem, _) =
+            Conjugation::for_emitted(class, text, info.stem_bytes, usize::from(info.form))?;
         Some(Self {
             class,
-            lemma: word(&[&text[..boundary], forms[5]])?,
+            lemma: word(&[stem, conjugation.dictionary_tail()])?,
         })
     }
 
     fn inflect(self, form: usize, suffix: &str) -> Option<Word> {
-        use VerbClass::*;
-        let lemma = self.lemma.as_str();
-        let ichidan = matches!(self.class, IchidanUpper | IchidanLower);
-        let first = if ichidan {
-            lemma.strip_suffix('る')?.chars().last()
-        } else {
-            None
-        };
-        let row = Self::row(self.class, first)?;
-        let stem = lemma.strip_suffix(row[5])?;
-        let base = if form == 4 && self.class == GodanR && honorific_r(stem) {
-            "い"
-        } else {
-            *row.get(form)?
-        };
-        let voiced = form == 6 && matches!(self.class, GodanG | GodanN | GodanB | GodanM);
-        if voiced {
-            if let Some(rest) = suffix.strip_prefix('て') {
-                return word(&[stem, base, "で", rest]);
-            }
-            if let Some(rest) = suffix.strip_prefix('た') {
-                return word(&[stem, base, "だ", rest]);
-            }
-        }
-        word(&[stem, base, suffix])
+        let (conjugation, stem) = Conjugation::for_lemma(self.class, self.lemma.as_str())?;
+        conjugation.inflect(stem, form, suffix).ok()
     }
-}
-
-fn honorific_r(stem: &str) -> bool {
-    ["くださ", "ござ", "なさ", "いらっしゃ", "おっしゃ"]
-        .iter()
-        .any(|tail| stem.ends_with(tail))
 }
 
 fn word(parts: &[&str]) -> Option<Word> {
@@ -237,9 +162,10 @@ impl Connection {
             | (Aru, "ある")
             | (IchidanUpper, "いる" | "みる")
             | (IchidanLower, "あげる" | "くれる")
+            | (Kureru, "くれる")
             | (GodanK, "おく" | "いただく")
             | (GodanW, "しまう" | "もらう")
-            | (GodanR, "くださる") => Self::TeAuxiliary,
+            | (GodanRHonorific, "くださる") => Self::TeAuxiliary,
             (GodanS, "だす" | "なおす" | "とおす" | "こなす")
             | (GodanK, "ぬく")
             | (GodanR, "おわる" | "きる")

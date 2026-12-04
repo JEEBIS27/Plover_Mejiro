@@ -9,6 +9,7 @@ extern crate std;
 #[cfg(feature = "reverse")]
 pub mod reverse;
 
+pub mod conjugation;
 pub mod ffi;
 pub mod ime;
 pub mod postfix;
@@ -104,17 +105,6 @@ fn small_key(parts: &[&str]) -> Result<Text<32>> {
     for p in parts {
         out.push(p)?;
     }
-    Ok(out)
-}
-fn replace(text: &str, from: &str, to: &str) -> Result<Text> {
-    let mut out = Text::new();
-    let mut remaining = text;
-    while let Some(i) = remaining.find(from) {
-        out.push(&remaining[..i])?;
-        out.push(to)?;
-        remaining = &remaining[i + from.len()..];
-    }
-    out.push(remaining)?;
     Ok(out)
 }
 fn get<'a, T>(table: &'a [(&str, T)], key: &str) -> Option<&'a T> {
