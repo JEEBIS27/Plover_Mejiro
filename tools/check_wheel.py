@@ -31,6 +31,7 @@ def main():
             "from Mejiro.engine import Engine; "
             "engine = Engine(); "
             "assert engine.preview('KI-').body == '\u304d'; "
+            "assert engine.preview('-SY').body == '\u3057\u3044'; "
             "print('Installed wheel: native engine OK')",
             str(installed),
         ], cwd=directory, env=env, check=True)

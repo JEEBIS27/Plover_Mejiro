@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#define MEJIRO_MAX_STROKE_DELAY 7
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -49,12 +50,14 @@ int32_t mejiro_core_translate(const uint8_t *, size_t, const mejiro_state *,
 /* Opaque runtime storage is caller-owned, must have the reported size and
  * alignment, and must be initialized before use. No allocator is required.
  * Context/state/undo/repeat/recording are shared with Rust Session<20>.
- * An undo with no history returns kind=1 and erase_units=2. */
+ * An undo with no history returns kind=1 and erase_units=2.
+ * Rewrite emits erase_units backspaces before text. Kind 3 restores the
+ * previous suffix after erase_units backspaces. */
 typedef struct {
     mejiro_translation translation;
     uint32_t erase_units;
     uint64_t ticket;
-    uint8_t kind, has_ticket, reserved[6];
+    uint8_t kind, has_ticket, inserted_units, reserved[5];
 } mejiro_event;
 size_t mejiro_core_session_size(void);
 size_t mejiro_core_session_align(void);
@@ -96,6 +99,11 @@ int32_t mejiro_core_session_rule_clear_all(uint8_t *session);
 uint32_t mejiro_abi_version(void);
 /* Plover confirmed-history preview; supports all control requests (0..6).
  * No argument is modified on failure. */
+/* Opaque Plover snapshot owned by the formatting history. */
+typedef struct mejiro_postfix_snapshot mejiro_postfix_snapshot;
+int32_t mejiro_plover_postfix(const uint8_t *, size_t, const mejiro_state *,
+    const mejiro_postfix_snapshot *, mejiro_postfix_snapshot **, uint8_t *, size_t);
+void mejiro_plover_postfix_free(mejiro_postfix_snapshot *);
 int32_t mejiro_plover_preview(const uint8_t *, size_t, const mejiro_state *,
                               uint8_t *, size_t, mejiro_state *,
                               uint8_t *request, uint8_t *argument);

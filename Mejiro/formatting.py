@@ -3,6 +3,7 @@
 Each Translation owns a state snapshot, so undo and multistroke replacement
 restore the same vowels, grammatical context and pending small-tsu.
 """
+from collections import deque
 import re
 
 from plover.translation import Translation
@@ -49,9 +50,25 @@ class ImeOutput:
         self.output.send_engine_command(command)
 
 
+def postfix_meta(ctx, argument):
+    """Use Plover's reversible logical text replacement."""
+    before, after, literal = argument.split(":", 2)
+    action = ctx.new_action()
+    action.prev_attach = action.next_attach = True
+    action.orthography = False
+    if ctx.last_text(len(before)) == before:
+        action.prev_replace = before
+        action.text = after
+    else:
+        action.text = literal
+    return action
+
+
 class NativeFormatter:
     def __init__(self, formatter):
         self.formatter = formatter
+        self.stroke_delay = native.stroke_delay_preference()
+        self.held = deque()
         if formatter is not None:
             self.output = ImeOutput(formatter._output)
             formatter.set_output(self.output)
@@ -71,7 +88,7 @@ class NativeFormatter:
                 boundary = True
         return native.State()
 
-    def resolve(self, translation, state):
+    def resolve(self, translation, state, *, previous=None, hold=False):
         marker = MARKER.fullmatch(getattr(translation, "_mejiro_source", translation.english or ""))
         if marker is None:
             if hasattr(translation, "_mejiro_state"):
@@ -98,6 +115,10 @@ class NativeFormatter:
         next_state = result.state
         body = result.body
         committed = getattr(translation, "_mejiro_committed", False)
+        edit = None
+        translation._mejiro_postfix = None
+        if committed and hasattr(translation, "_mejiro_postfix_literal"):
+            del translation._mejiro_postfix_literal
         if raw in native.USERS_MAP:
             override = native.engine().override(native.USERS_MAP[raw], state)
             body, next_state = override.body, override.state
@@ -138,8 +159,23 @@ class NativeFormatter:
             if typing_state.pending_sokuon and has_body:
                 body = "っ" + body
             next_state.pending_sokuon = typed.state.pending_sokuon
-        if not committed and body:
-            recording.record_output(body)
+        if raw not in native.USERS_MAP and result.request == 0:
+            anchor = (getattr(previous, "_mejiro_postfix", None)
+                      if previous is not None
+                      and getattr(previous, "_mejiro_mode", 0) == selected_mode
+                      else None)
+            translation._mejiro_postfix, edit = native.engine().postfix(raw, state, anchor)
+        literal = body
+        if edit is not None:
+            before, body = edit
+            translation._mejiro_postfix_literal = literal
+        recorded = ("}{#BackSpace}{" * len(edit[0]) + body) if edit is not None else body
+        translation._mejiro_record_body = recorded
+        if not committed and recorded:
+            if hold:
+                translation._mejiro_record_on_send = True
+            else:
+                recording.record_output(recorded)
         translation._mejiro_control_only = result.request in (3, 4, 5) or raw.replace("-", "") in (
             "#STKNYIAUntk", "STKNYIAUntk*", "#STKNYIAUntkSTKNYIAUntk*",
         )
@@ -149,15 +185,21 @@ class NativeFormatter:
             next_state.mode = selected_mode
         translation._mejiro_state = next_state.clone()
         translation._mejiro_body = body
-        translation.english = "{^" + body + "^}"
+        if edit is None:
+            translation.english = "{^" + body + "^}"
+        else:
+            translation.english = "{:mejiro_postfix:" + before + ":" + body + ":" + literal + "}"
         return next_state
 
     def format(self, undo, do, prev):
+        if self.stroke_delay:
+            self.format_with_delay(undo, do, prev)
+            return
         state = self.previous_state(prev)
         history = list(prev or ())
         pending_undo = undo
         for translation in do:
-            state = self.resolve(translation, state)
+            state = self.resolve(translation, state, previous=history[-1] if history else None)
             self.output.mode = getattr(translation, "_mejiro_mode", 0)
             self.formatter.format(pending_undo, [translation], history)
             pending_undo = []
@@ -168,21 +210,92 @@ class NativeFormatter:
             self.formatter.format(pending_undo, [], history)
 
 
+    def format_with_delay(self, undo, do, prev):
+        state = self.previous_state(prev)
+        held_ids = {id(translation) for translation in self.held}
+        undone_ids = {id(translation) for translation in undo}
+        self.held = deque(translation for translation in self.held if id(translation) not in undone_ids)
+        undo = [translation for translation in undo if id(translation) not in held_ids]
+        history = [translation for translation in (prev or ()) if id(translation) not in held_ids]
+
+        def send(translation):
+            if getattr(translation, "_mejiro_record_on_send", False):
+                recording.record_output(getattr(translation, "_mejiro_record_body", translation._mejiro_body))
+                translation._mejiro_record_on_send = False
+            self.output.mode = getattr(translation, "_mejiro_mode", 0)
+            self.formatter.format(undo, [translation], history)
+            undo.clear()
+            history.append(translation)
+
+        previous = (prev or [None])[-1]
+        for translation in do:
+            source = getattr(translation, "_mejiro_source", translation.english or "")
+            marker = MARKER.fullmatch(source)
+            kind = native.DelayKind.CONTROL
+            if marker:
+                raw = marker.group(1)
+                if raw in native.USERS_MAP:
+                    kind = native.DelayKind.TEXT
+                else:
+                    kind = native.engine().delay_kind(raw, state)
+            if kind == native.DelayKind.TEXT:
+                state = self.resolve(translation, state, previous=previous, hold=True)
+                if len(self.held) == self.stroke_delay:
+                    send(self.held.popleft())
+                self.held.append(translation)
+                previous = translation
+                continue
+            if kind == native.DelayKind.EMPTY:
+                state = self.resolve(translation, state)
+                translation._mejiro_control_only = True
+                previous = translation
+                continue
+
+            had_held = bool(self.held)
+            while self.held:
+                send(self.held.popleft())
+            if kind == native.DelayKind.ENTER and had_held:
+                translation.english = "{^}"
+                translation._mejiro_state = state.clone()
+                translation._mejiro_control_only = True
+                previous = translation
+                continue
+            state = self.resolve(translation, state)
+            send(translation)
+            previous = translation
+        if undo:
+            self.output.mode = getattr(history[-1], "_mejiro_mode", 0) if history else 0
+            self.formatter.format(undo, [], history)
+
+
 class EngineExtension:
     def __init__(self, engine):
         self.engine = engine
         self.adapter = NativeFormatter(engine._formatter)
 
     def start(self):
-        native.engine()  # Fail before altering the listener list.
+        native.engine()
+        translator = self.engine._translator
+        if self.adapter.stroke_delay:
+            self._set_min_undo_length = translator.set_min_undo_length
+            translator.set_min_undo_length = self._keep_pending_history
+            self._keep_pending_history(self.engine.config["undo_levels"])
         self.engine._formatter.set_output(self.adapter.output)
-        self.engine._translator.remove_listener(self.engine._formatter.format)
-        self.engine._translator.add_listener(self.adapter.format)
+        translator.remove_listener(self.engine._formatter.format)
+        translator.add_listener(self.adapter.format)
+
+    def _keep_pending_history(self, undo_levels):
+        # Pending strokes use history in addition to the host's undo allowance.
+        self._set_min_undo_length(undo_levels + self.adapter.stroke_delay)
 
     def stop(self):
-        self.engine._translator.remove_listener(self.adapter.format)
+        translator = self.engine._translator
+        translator.remove_listener(self.adapter.format)
         self.engine._formatter.set_output(self.adapter.output.output)
-        self.engine._translator.add_listener(self.engine._formatter.format)
+        translator.add_listener(self.engine._formatter.format)
+        if self.adapter.stroke_delay:
+            translator.set_min_undo_length = self._set_min_undo_length
+            translator.set_min_undo_length(self.engine.config["undo_levels"])
 
 
 def repeat_last_output(translator, stroke, argument):
@@ -198,7 +311,10 @@ def repeat_last_output(translator, stroke, argument):
     for previous in reversed(history):
         if not previous.has_undo():
             continue
-        repeated = Translation([stroke], previous.english)
+        english = previous.english
+        if hasattr(previous, "_mejiro_postfix_literal"):
+            english = "{^" + previous._mejiro_body + "^}"
+        repeated = Translation([stroke], english)
         state = getattr(previous, "_mejiro_state", None)
         if state is not None:
             repeated._mejiro_state = state.clone()
@@ -206,7 +322,10 @@ def repeat_last_output(translator, stroke, argument):
             repeated._mejiro_state.vowel &= 0x0f
             repeated._mejiro_body = previous._mejiro_body
             repeated._mejiro_mode = previous._mejiro_mode
-            recording.record_output(repeated._mejiro_body)
+            if native.stroke_delay_preference():
+                repeated._mejiro_record_on_send = True
+            else:
+                recording.record_output(repeated._mejiro_body)
         translator.translate_translation(repeated)
         return
 

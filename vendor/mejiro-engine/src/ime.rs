@@ -35,8 +35,45 @@ pub enum VerbClass {
     Suru,
     Kuru,
     Desu,
+    Yuku,
+    GodanKSokuon,
+    GodanRHonorific,
+    GodanWUonbin,
+    Kureru,
+    SuruSa,
+    Zuru,
 }
 impl VerbClass {
+    pub fn from_name(name: &str) -> Option<Self> {
+        use VerbClass::*;
+        Some(match name {
+            "GodanK" => GodanK,
+            "GodanG" => GodanG,
+            "GodanS" => GodanS,
+            "GodanT" => GodanT,
+            "GodanN" => GodanN,
+            "GodanB" => GodanB,
+            "GodanM" => GodanM,
+            "GodanR" => GodanR,
+            "GodanW" => GodanW,
+            "IchidanUpper" => IchidanUpper,
+            "IchidanLower" => IchidanLower,
+            "Iku" => Iku,
+            "Aru" => Aru,
+            "Suru" => Suru,
+            "Kuru" => Kuru,
+            "Desu" => Desu,
+            "Yuku" => Yuku,
+            "GodanKSokuon" => GodanKSokuon,
+            "GodanRHonorific" => GodanRHonorific,
+            "GodanWUonbin" => GodanWUonbin,
+            "Kureru" => Kureru,
+            "SuruSa" => SuruSa,
+            "Zuru" => Zuru,
+            _ => return None,
+        })
+    }
+
     pub(crate) fn row(row: &str) -> Option<Self> {
         Some(match row {
             "k" => Self::GodanK,
@@ -56,6 +93,13 @@ impl VerbClass {
         })
     }
 }
+/// Morphological form of an explicit i-adjective ending stroke.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdjectiveEnding {
+    Plain,
+    Continuative,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerbInfo {
     pub class: Option<VerbClass>,
@@ -87,17 +131,28 @@ pub struct Analysis {
     /// Consult segment kinds before treating any part as a kana reading.
     pub canonical_text: Text,
     segments: [Segment; SEGMENT_CAPACITY],
+    adjective_endings: [Option<AdjectiveEnding>; SEGMENT_CAPACITY],
     len: usize,
 }
 impl Analysis {
     pub fn segments(&self) -> &[Segment] {
         &self.segments[..self.len]
     }
+
+    /// Grammar of an explicit i-adjective ending at the given segment index.
+    /// Attached particles and phonetic lookalikes have no adjective metadata.
+    pub fn adjective_ending(&self, segment: usize) -> Option<AdjectiveEnding> {
+        self.adjective_endings[..self.len]
+            .get(segment)
+            .copied()
+            .flatten()
+    }
 }
 #[derive(Default)]
 pub(crate) struct Trace {
     text: Text,
     segments: [Segment; SEGMENT_CAPACITY],
+    adjective_endings: [Option<AdjectiveEnding>; SEGMENT_CAPACITY],
     len: usize,
 }
 impl Default for Segment {
@@ -147,6 +202,21 @@ pub(crate) fn mark(
     }
     Ok(())
 }
+pub(crate) fn mark_fixed_ending(
+    trace: &mut Option<&mut Trace>,
+    end: usize,
+    context: Context,
+    adjective: Option<AdjectiveEnding>,
+) -> Result<()> {
+    if let Some(t) = trace {
+        let index = t.len;
+        t.push(0, end, SegmentKind::FixedKana, context, None)?;
+        if t.len > index {
+            t.adjective_endings[index] = adjective;
+        }
+    }
+    Ok(())
+}
 pub(crate) fn capture(trace: &mut Option<&mut Trace>, text: &Text) {
     if let Some(t) = trace {
         t.capture(text);
@@ -178,6 +248,7 @@ pub fn analyze(
         translation,
         canonical_text: trace.text,
         segments: trace.segments,
+        adjective_endings: trace.adjective_endings,
         len: trace.len,
     })
 }

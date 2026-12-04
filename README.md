@@ -603,6 +603,8 @@ USERS_MAP = { # ユーザー略語の定義
 
 `SIUn-TKAn*` → 「そういうはなしだった」
 
+両手モードで `-SY` を単独で打つと、固定語尾の「しい」が出ます。表の「さい」は、`*` で合成するときの右手側の読みです。
+
 ---
 ### タイピングモード(Typing Mode)
 
@@ -662,7 +664,7 @@ Windows 64bit用のビルド済みwheelにはRustエンジンのDLLが含まれ�
 3. 次のコマンドでインストールします。wheelのパスは実際にダウンロードしたファイルの絶対パスに置き換えてください。
 
 ```powershell
-.\plover_console.exe -s plover_plugins install --upgrade "C:\Users\ユーザー名\Downloads\mejiro-2.8.1-py3-none-win_amd64.whl"
+.\plover_console.exe -s plover_plugins install --upgrade "C:\Users\ユーザー名\Downloads\mejiro-2.9.1-py3-none-win_amd64.whl"
 ```
 
 4. `Successfully installed` と表示されたら、Ploverを起動します。更新時も新しいwheelで同じ手順を行います。
@@ -683,3 +685,11 @@ Ploverのコマンドによる導入方法は[公式Wiki](https://plover.wiki/in
 最新情報は[**X**](https://x.com/jeebis_iox)や[**note**](https://note.com/jeebis_keyboard)をご確認ください。
 
 ---
+
+### 動詞の連結と活用の後付け
+
+メジロ式で動詞を続けて打つと「話す＋思う」は「はなしておもう」、「話す＋出す」は「はなしだす」、「話す＋なる」は「おはなしになる」になります。後ろに「しない」を打って活用を変える操作や、右手の「しい」「い」の活用にも対応します。`-U` は直前の書き換えを取り消し、書き換える前の読みを復元します。Enter、別の出力、辞書の上書きで打鍵の連続性が途切れます。
+
+### 打鍵の保留
+
+Ploverを起動する環境で `MEJIRO_STROKE_DELAY` に0〜7を指定すると、直近の打鍵をその数だけ保留します。0は即時入力です。新しい打鍵で最も古い一打を送り、`-n` で保留分をすべて送ります。`-U` は保留中の最後の一打を取り消します。

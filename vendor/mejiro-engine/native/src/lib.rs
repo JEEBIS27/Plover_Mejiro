@@ -2,13 +2,107 @@
 //! target-specific staticlib/panic glue (QMK), without this std crate.
 mod plover;
 mod reverse;
-use mejiro_engine::{State, translate};
+use mejiro_engine::{State, delay_disposition, translate};
 
 use mejiro_engine::ffi::CState as NativeState;
 /// ABI version for adapters to reject incompatible binaries.
 #[unsafe(no_mangle)]
 pub extern "C" fn mejiro_abi_version() -> u32 {
     1
+}
+
+/// Return the core delay disposition for Plover's confirmed-formatting adapter.
+///
+/// # Safety
+/// Stroke bytes and the state pointer must be readable and valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mejiro_plover_delay_kind(
+    stroke: *const u8,
+    stroke_len: usize,
+    state: *const NativeState,
+) -> i32 {
+    if stroke.is_null() || state.is_null() {
+        return -1;
+    }
+    let Ok(raw) = core::str::from_utf8(unsafe { core::slice::from_raw_parts(stroke, stroke_len) })
+    else {
+        return -1;
+    };
+    let Ok(state) = State::try_from(unsafe { *state }) else {
+        return -1;
+    };
+    match translate(raw, state, true) {
+        Ok(translation) => delay_disposition(raw, state, &translation) as i32,
+        Err(_) => -1,
+    }
+}
+
+/// Analyze one stroke for a Plover formatting-history snapshot. Returns 1 for
+/// a replacement, 0 for ordinary input, or a negative error. For a replacement
+/// the buffer contains old and new UTF-8 suffixes, each NUL terminated.
+///
+/// # Safety
+/// All pointers must be valid and non-overlapping, except a null previous
+/// handle is allowed. A non-null result handle must be released once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mejiro_plover_postfix(
+    stroke: *const u8,
+    stroke_len: usize,
+    state: *const NativeState,
+    previous: *const mejiro_engine::postfix::Pending,
+    next: *mut *mut mejiro_engine::postfix::Pending,
+    output: *mut u8,
+    capacity: usize,
+) -> i32 {
+    if stroke.is_null() || state.is_null() || next.is_null() || output.is_null() {
+        return -1;
+    }
+    let Ok(raw) = core::str::from_utf8(unsafe { core::slice::from_raw_parts(stroke, stroke_len) })
+    else {
+        return -1;
+    };
+    let Ok(state) = State::try_from(unsafe { *state }) else {
+        return -1;
+    };
+    static RULES: mejiro_engine::RuleStore = mejiro_engine::RuleStore::new();
+    let previous = unsafe { previous.as_ref() };
+    let Ok(update) = mejiro_engine::postfix::advance(raw, state, &RULES, previous) else {
+        return -1;
+    };
+    let replaced = if let (Some(previous), Some(replacement)) = (previous, update.replacement) {
+        let old = &previous.text().as_bytes()[replacement.common_bytes..];
+        let new = replacement.suffix().as_bytes();
+        if old.len() + new.len() + 2 > capacity {
+            return -2;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(old.as_ptr(), output, old.len());
+            *output.add(old.len()) = 0;
+            let out = output.add(old.len() + 1);
+            core::ptr::copy_nonoverlapping(new.as_ptr(), out, new.len());
+            *out.add(new.len()) = 0;
+        }
+        1
+    } else {
+        0
+    };
+    unsafe {
+        *next = update.pending.map_or(core::ptr::null_mut(), |value| {
+            Box::into_raw(Box::new(value))
+        });
+    }
+    replaced
+}
+
+/// # Safety
+/// A non-null pointer must be an owned handle returned by mejiro_plover_postfix.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mejiro_plover_postfix_free(
+    snapshot: *mut mejiro_engine::postfix::Pending,
+) {
+    if !snapshot.is_null() {
+        drop(unsafe { Box::from_raw(snapshot) });
+    }
 }
 
 /// Plover preview including control classification. Formatting history, rather

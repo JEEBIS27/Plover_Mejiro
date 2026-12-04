@@ -234,7 +234,8 @@ pub struct CEvent {
     /// 0 emit, 1 undo, 2 control. Undo output describes what is removed.
     pub kind: u8,
     pub has_ticket: u8,
-    pub reserved: [u8; 6],
+    pub inserted_units: u8,
+    pub reserved: [u8; 5],
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn mejiro_core_session_size() -> usize {
@@ -296,7 +297,7 @@ pub unsafe extern "C" fn mejiro_core_session_process(
     let translation = Translation {
         output: e.output,
         next: s.state(),
-        request: if e.kind == EventKind::Undo {
+        request: if matches!(e.kind, EventKind::Undo | EventKind::UndoRewrite) {
             Request::Undo
         } else {
             Request::Output
@@ -307,6 +308,7 @@ pub unsafe extern "C" fn mejiro_core_session_process(
         EventKind::Emit => 0,
         EventKind::Undo => 1,
         EventKind::Control => 2,
+        EventKind::UndoRewrite => 3,
     };
     unsafe {
         output.write(CEvent {
@@ -315,7 +317,8 @@ pub unsafe extern "C" fn mejiro_core_session_process(
             ticket: e.ticket.unwrap_or(0),
             kind,
             has_ticket: e.ticket.is_some() as u8,
-            reserved: [0; 6],
+            inserted_units: e.inserted_units.unwrap_or(0),
+            reserved: [0; 5],
         })
     };
     0

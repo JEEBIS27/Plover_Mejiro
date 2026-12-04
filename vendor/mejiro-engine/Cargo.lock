@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "mejiro-engine"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "mejiro-native"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mejiro-engine",
 ]

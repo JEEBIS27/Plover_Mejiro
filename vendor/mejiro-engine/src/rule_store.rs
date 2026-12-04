@@ -1,4 +1,4 @@
-use crate::{Context, Error, Result, Stroke, Text};
+use crate::{Context, Error, Result, Stroke, Text, conjugation::Conjugation};
 
 /// Fixed-size, allocation-free overlay for editable dictionary entries.
 /// A hidden entry masks a built-in entry; removing the overlay restores it.
@@ -147,13 +147,18 @@ impl RuleStore {
         if value.is_empty() && kind != RuleKind::GeneralLeft && kind != RuleKind::GeneralRight {
             return Err(Error::InvalidState);
         }
-        if kind == RuleKind::Verb {
-            if !valid_row(row) {
-                return Err(Error::InvalidState);
-            }
-        } else if !row.is_empty() {
+        let row = if kind == RuleKind::Verb {
+            let conjugation =
+                Conjugation::from_legacy_row(value, row).ok_or(Error::InvalidState)?;
+            conjugation
+                .registered_prefix(value)
+                .ok_or(Error::InvalidState)?;
+            conjugation.registration_row()
+        } else if row.is_empty() {
+            row
+        } else {
             return Err(Error::InvalidState);
-        }
+        };
         if kind != RuleKind::General && context != Context::Unknown {
             return Err(Error::InvalidState);
         }
@@ -216,18 +221,4 @@ impl RuleStore {
         }
         Ok(())
     }
-}
-
-fn valid_row(row: &str) -> bool {
-    if matches!(row, "sh" | "kh") {
-        return true;
-    }
-    let (table, consonant) = if let Some(c) = row.strip_suffix('i') {
-        (crate::CONJUGATE_KAMI_MAP, c)
-    } else if let Some(c) = row.strip_suffix('e') {
-        (crate::CONJUGATE_SIMO_MAP, c)
-    } else {
-        (crate::CONJUGATE_GODAN_MAP, row)
-    };
-    crate::get(table, consonant).is_some()
 }

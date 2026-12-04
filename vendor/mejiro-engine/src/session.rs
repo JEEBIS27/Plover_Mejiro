@@ -6,15 +6,18 @@ pub enum EventKind {
     Emit,
     Undo,
     Control,
+    UndoRewrite,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Event {
     pub kind: EventKind,
     /// For Undo, this is the output being removed, not text to emit.
     pub output: Output,
-    /// Adapter-supplied erase units, never inferred from UTF-8 bytes.
+    /// Backspaces to send before the edit, in the host’s deletion units.
     pub erase_units: u32,
     pub ticket: Option<u64>,
+    /// Kana units in a rewrite’s inserted suffix, used for its undo receipt.
+    pub inserted_units: Option<u8>,
 }
 #[derive(Clone, Copy)]
 struct Entry {
@@ -22,6 +25,8 @@ struct Entry {
     output: Output,
     receipt: Option<u32>,
     ticket: u64,
+    previous_postfix: Option<postfix::Pending>,
+    restore_at: Option<u8>,
 }
 const EMPTY_ENTRY: Entry = Entry {
     before: State {
@@ -34,6 +39,8 @@ const EMPTY_ENTRY: Entry = Entry {
     output: Output::new(),
     receipt: None,
     ticket: 0,
+    previous_postfix: None,
+    restore_at: None,
 };
 
 /// Firmware-style runtime. Plover may instead use `translate` and keep snapshots
@@ -55,6 +62,8 @@ pub struct Session<const H: usize = 20> {
     typing_mode: Mode,
     eager_romaji_sokuon: bool,
     rules: RuleStore,
+    postfix_enabled: bool,
+    postfix: Option<postfix::Pending>,
 }
 impl<const H: usize> Default for Session<H> {
     fn default() -> Self {
@@ -78,8 +87,23 @@ impl<const H: usize> Session<H> {
             typing_mode: Mode::Romaji,
             eager_romaji_sokuon: false,
             rules: RuleStore::new(),
+            postfix_enabled: false,
+            postfix: None,
         }
     }
+    /// Enable consecutive edits for a host that can apply erase-and-insert events.
+    pub fn set_postfix(&mut self, enabled: bool) {
+        if self.postfix_enabled != enabled {
+            self.postfix_enabled = enabled;
+            self.reset();
+        }
+    }
+
+    /// Close the trailing word without changing text or other grammar context.
+    pub fn break_postfix(&mut self) {
+        self.postfix = None;
+    }
+
     pub fn state(&self) -> State {
         self.state
     }
@@ -194,6 +218,9 @@ impl<const H: usize> Session<H> {
         if mode == Mode::Kana {
             return Err(Error::InvalidState);
         }
+        if self.typing_mode != mode {
+            self.break_postfix();
+        }
         self.typing_mode = mode;
         if self.state.mode != Mode::Kana {
             self.state.mode = mode;
@@ -203,6 +230,7 @@ impl<const H: usize> Session<H> {
     /// Explicit boundary when external editing/IME changes make receipts stale.
     /// Keep recorded macros and user mode settings; clear linguistic state.
     pub fn reset(&mut self) {
+        self.break_postfix();
         self.state.context = Context::Unknown;
         self.state.vowel = 0;
         self.state.pending_sokuon = false;
@@ -231,7 +259,7 @@ impl<const H: usize> Session<H> {
         }
     }
     fn emit(&mut self, output: Output, next: State) -> Result<Event> {
-        self.emit_recorded(output, next, &[], None)
+        self.emit_recorded(output, next, &[], None, None)
     }
     fn emit_recorded(
         &mut self,
@@ -239,6 +267,7 @@ impl<const H: usize> Session<H> {
         next: State,
         external: &[RecordedEvent],
         exclude: Option<usize>,
+        rewrite: Option<(u32, u8, u8)>,
     ) -> Result<Event> {
         // Validate every active recorder before changing any state.
         let mut updated = [None; 7];
@@ -248,6 +277,11 @@ impl<const H: usize> Session<H> {
                     return Err(Error::Capacity);
                 }
                 let mut value = self.macros[i];
+                if let Some((erased, _, _)) = rewrite {
+                    for _ in 0..erased {
+                        value.push_key(Key::Backspace)?;
+                    }
+                }
                 value.append(&output)?;
                 *slot = Some(value);
             }
@@ -266,6 +300,12 @@ impl<const H: usize> Session<H> {
                 output,
                 receipt: if output.is_empty() { Some(0) } else { None },
                 ticket: self.serial,
+                previous_postfix: output
+                    .operations()
+                    .is_empty()
+                    .then_some(self.postfix)
+                    .flatten(),
+                restore_at: rewrite.map(|(_, _, at)| at),
             };
             if self.len == H {
                 self.history[self.start] = entry;
@@ -283,6 +323,7 @@ impl<const H: usize> Session<H> {
             self.len = 0;
         }
         self.state = next;
+        self.break_postfix();
         for (i, value) in updated.into_iter().enumerate() {
             if let Some(v) = value {
                 self.external[i].append(external, self.macros[i].text.len, self.macros[i].count);
@@ -292,10 +333,45 @@ impl<const H: usize> Session<H> {
         Ok(Event {
             kind: EventKind::Emit,
             output,
-            erase_units: 0,
+            erase_units: rewrite.map_or(0, |(erased, _, _)| erased),
             ticket,
+            inserted_units: rewrite.map(|(_, inserted, _)| inserted),
         })
     }
+    fn process_output(&mut self, raw: &str, t: Translation) -> Result<Event> {
+        if !self.postfix_enabled || H == 0 {
+            return self.emit(t.output, t.next);
+        }
+        let previous = self.postfix.filter(|_| {
+            self.len != 0
+                && self.history[(self.start + self.len - 1) % H]
+                    .receipt
+                    .is_some()
+        });
+        let update = postfix::advance(raw, self.state, &self.rules, previous.as_ref())?;
+        let event = if let (Some(old), Some(edit)) = (previous, update.replacement) {
+            let mut output = Output::new();
+            output.context = t.output.context;
+            output.push_text(edit.suffix())?;
+            let mut next = t.next.with_pending_sokuon(false);
+            render(&mut output, &mut next)?;
+            self.finish_sokuon(&mut output, &mut next)?;
+            let removed = old.text()[edit.common_bytes..].chars().count() as u32;
+            let inserted = edit.suffix().chars().count() as u8;
+            self.emit_recorded(
+                output,
+                next,
+                &[],
+                None,
+                Some((removed, inserted, edit.common_bytes as u8)),
+            )?
+        } else {
+            self.emit(t.output, t.next)?
+        };
+        self.postfix = update.pending;
+        Ok(event)
+    }
+
     /// A host dictionary override is literal text with unknown grammar. It
     /// still participates in typing conversion, undo, repeat, and recording.
     pub fn process_override(&mut self, text: &str) -> Result<Event> {
@@ -315,26 +391,28 @@ impl<const H: usize> Session<H> {
     pub fn process(&mut self, raw: &str) -> Result<Event> {
         let translation = self.preview(raw, true)?;
         let input_mode = translation.next.input_mode;
-        let event = self.process_translation(translation)?;
+        let event = self.process_translation(raw, translation)?;
         self.state.input_mode = input_mode;
         Ok(event)
     }
-    fn process_translation(&mut self, t: Translation) -> Result<Event> {
+    fn process_translation(&mut self, raw: &str, t: Translation) -> Result<Event> {
         self.replayed_external = ExternalLog::new();
         let control = Event {
             kind: EventKind::Control,
             output: Output::new(),
             erase_units: 0,
             ticket: None,
+            inserted_units: None,
         };
         match t.request {
             Request::Output
                 if t.output.is_empty() && t.next.input_mode != self.state.input_mode =>
             {
                 self.state = t.next;
+                self.break_postfix();
                 Ok(control)
             }
-            Request::Output => self.emit(t.output, t.next),
+            Request::Output => self.process_output(raw, t),
             Request::Undo => {
                 if self.len == 0 {
                     // The host may still contain text after our bounded history
@@ -345,21 +423,38 @@ impl<const H: usize> Session<H> {
                         output: Output::new(),
                         erase_units: 2,
                         ticket: None,
+                        inserted_units: None,
                     });
                 }
                 let entry = self.history[(self.start + self.len - 1) % H];
                 let erase_units = entry.receipt.ok_or(Error::Unacknowledged)?;
                 let mode = self.state.mode;
                 let input_mode = t.next.input_mode;
+                let (kind, output) = if let (Some(previous), Some(at)) =
+                    (entry.previous_postfix, entry.restore_at)
+                {
+                    let mut output = Output::new();
+                    output.context = entry.before.context;
+                    output.push_text(&previous.text()[usize::from(at)..])?;
+                    let mut state = entry.before.with_pending_sokuon(false);
+                    state.mode = mode;
+                    render(&mut output, &mut state)?;
+                    self.finish_sokuon(&mut output, &mut state)?;
+                    (EventKind::UndoRewrite, output)
+                } else {
+                    (EventKind::Undo, entry.output)
+                };
                 self.state = entry.before;
                 self.state.mode = mode;
                 self.state.input_mode = input_mode;
                 self.len -= 1;
+                self.postfix = entry.previous_postfix;
                 Ok(Event {
-                    kind: EventKind::Undo,
-                    output: entry.output,
+                    kind,
+                    output,
                     erase_units,
                     ticket: None,
+                    inserted_units: None,
                 })
             }
             Request::Repeat => {
@@ -372,6 +467,7 @@ impl<const H: usize> Session<H> {
                 self.emit(output, next)
             }
             Request::ToggleTyping => {
+                self.break_postfix();
                 self.state.mode = if self.state.mode == Mode::Kana {
                     self.typing_mode
                 } else {
@@ -380,6 +476,7 @@ impl<const H: usize> Session<H> {
                 Ok(control)
             }
             Request::ToggleRecording(i) => {
+                self.break_postfix();
                 let i = i as usize;
                 if self.active[i] {
                     self.stop(i);
@@ -393,6 +490,7 @@ impl<const H: usize> Session<H> {
                 Ok(control)
             }
             Request::StopRecording => {
+                self.break_postfix();
                 if self.order_len > 0 {
                     let i = self.order[self.order_len - 1] as usize;
                     self.stop(i);
@@ -410,7 +508,7 @@ impl<const H: usize> Session<H> {
                     next.context = Context::Unknown;
                 }
                 let result =
-                    self.emit_recorded(output, next, external.as_slice(), Some(i as usize));
+                    self.emit_recorded(output, next, external.as_slice(), Some(i as usize), None);
                 if result.is_ok() {
                     self.replayed_external = external;
                 }

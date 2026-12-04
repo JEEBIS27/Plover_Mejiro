@@ -1,6 +1,7 @@
 //! Desktop reverse lookup. Firmware builds do not enable the `reverse` feature.
 //! Candidate strokes are always checked with the forward translator, including
 //! runtime dictionary overlays and state carried across strokes.
+use crate::rules::fixed_ending;
 use crate::tables::{
     ABSTRACT_MAP, ABSTRACT_MAP_LEFT, ABSTRACT_MAP_RIGHT, CONSONANTS, DEMONSTRATIVES,
     EXCEPTION_KANA, FIXED_ENDINGS, MINOR_DIPHTHONGS, PARTICLE_KEY_LIST, VERB_MAP,
@@ -238,7 +239,11 @@ fn seeds(target: &str, rules: &RuleStore) -> Vec<(String, Kind)> {
         }
     }
     for (key, _) in FIXED_ENDINGS {
-        raw.insert((*key).into());
+        for left in PARTICLE_KEY_LIST {
+            for right in PARTICLE_KEY_LIST {
+                raw.insert(std::format!("{left}{key}{right}"));
+            }
+        }
     }
     for left in ["", "n", "Nn", "NAn"] {
         for thumb in PARTICLE_KEY_LIST {
@@ -350,9 +355,6 @@ fn classify(raw: &str, rules: &RuleStore) -> Kind {
     };
     let l = s.left;
     let r = s.right;
-    if FIXED_ENDINGS.iter().any(|(key, _)| *key == raw) {
-        return Kind::General;
-    }
     if r.vowel.is_empty()
         && matches!(r.consonant, "TN" | "SN")
         && let Ok(analysis) = crate::ime::analyze(raw, State::default(), false, rules)
@@ -375,6 +377,7 @@ fn classify(raw: &str, rules: &RuleStore) -> Kind {
         .map(|e| !e.hidden)
         .unwrap_or_else(|| {
             ABSTRACT_MAP.iter().any(|(k, _)| *k == full)
+                || fixed_ending(&key, &s).is_some()
                 || !s.star && demonstrative_direct(l.consonant, l.vowel, &rk).is_some()
         });
     let lk = std::format!("{}{}", l.consonant, l.vowel);
@@ -481,12 +484,18 @@ fn output_segments(
     {
         if kind == Kind::General
             && let Ok(analysis) = crate::ime::analyze(raw, state, false, rules)
-            && let [word, suffix] = analysis.segments()
-            && word.kind == crate::ime::SegmentKind::GeneralAbbreviation
+            && let [word, suffix @ ..] = analysis.segments()
+            && !suffix.is_empty()
             && matches!(
-                suffix.kind,
-                crate::ime::SegmentKind::Particle | crate::ime::SegmentKind::Copula
+                word.kind,
+                crate::ime::SegmentKind::GeneralAbbreviation | crate::ime::SegmentKind::FixedKana
             )
+            && suffix.iter().all(|s| {
+                matches!(
+                    s.kind,
+                    crate::ime::SegmentKind::Particle | crate::ime::SegmentKind::Copula
+                )
+            })
         {
             let middle = start + analysis.canonical_text.as_str()[..word.end].chars().count();
             return split(middle, None);

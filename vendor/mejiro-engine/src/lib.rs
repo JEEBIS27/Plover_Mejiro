@@ -9,8 +9,10 @@ extern crate std;
 #[cfg(feature = "reverse")]
 pub mod reverse;
 
+pub mod conjugation;
 pub mod ffi;
 pub mod ime;
+pub mod postfix;
 mod tables;
 pub const MACRO_KEYS: &[&str] = &["n", "t", "k", "nt", "nk", "tk", "ntk"];
 mod recording;
@@ -18,6 +20,7 @@ mod render;
 mod rule_store;
 mod rules;
 mod session;
+mod stroke_delay;
 use core::fmt;
 pub use recording::{EXTERNAL_CAPACITY, HidEvent, RecordedEvent};
 pub use render::render;
@@ -27,6 +30,9 @@ pub use rule_store::{
 };
 pub use rules::{Request, Translation, particle, translate, translate_with_rules};
 pub use session::{Event, EventKind, Session};
+pub use stroke_delay::{
+    DelayDisposition, DelayQueue, DelayedStrokes, MAX_STROKE_DELAY, StrokeDelay, delay_disposition,
+};
 use tables::*;
 
 pub const TEXT_CAPACITY: usize = 512;
@@ -99,17 +105,6 @@ fn small_key(parts: &[&str]) -> Result<Text<32>> {
     for p in parts {
         out.push(p)?;
     }
-    Ok(out)
-}
-fn replace(text: &str, from: &str, to: &str) -> Result<Text> {
-    let mut out = Text::new();
-    let mut remaining = text;
-    while let Some(i) = remaining.find(from) {
-        out.push(&remaining[..i])?;
-        out.push(to)?;
-        remaining = &remaining[i + from.len()..];
-    }
-    out.push(remaining)?;
     Ok(out)
 }
 fn get<'a, T>(table: &'a [(&str, T)], key: &str) -> Option<&'a T> {

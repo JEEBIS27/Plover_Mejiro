@@ -3,9 +3,12 @@
 import contextlib
 import configparser
 import io
+import os
 from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from plover import system
 from plover.dictionary.json_dict import JsonDictionary
@@ -17,7 +20,7 @@ from plover.translation import Translation, Translator
 from plover_python_dictionary import PythonDictionary
 
 from Mejiro import engine as native
-from Mejiro.formatting import NativeFormatter
+from Mejiro.formatting import EngineExtension, NativeFormatter
 from Mejiro.dictionaries.default import func, recording
 from Mejiro.dictionaries.default.settings import COMMA, PARTICLE_KEY_LIST
 from Mejiro.dictionaries.default.translate import kana_to_typing_output
@@ -93,6 +96,79 @@ class ParticleTests(unittest.TestCase):
                 self.translator.translate(Stroke(raw))
         return self.output.text
 
+    def test_postfix_rewrite_and_undo_use_plover_history(self):
+        for keys, expected in [
+            (("AU-*",), "はなしておもう"),
+            (("TNA-S",), "はなしだす"),
+            (("TU-TNU*", "-SKI"), "はなしつづけている"),
+            (("NA-ST",), "おはなしになる"),
+            (("n-n*",), "はなしていない"),
+        ]:
+            with self.subTest(strokes=keys):
+                self.make_engine()
+                self.assertEqual(self.stroke("TKA-NA*", *keys), expected)
+                for _ in keys:
+                    self.stroke("-U")
+                self.assertEqual(self.output.text, "はなす")
+        self.make_engine()
+        self.assertEqual(self.stroke("-SY", "-n*"), "しくない")
+        self.make_engine()
+        self.assertEqual(self.stroke("TKA-NA*", "-n", "AU-*"), "はなすおもう")
+        self.make_engine()
+        self.assertEqual(self.stroke("TKA-NA*", "KA-", "AU-*"), "はなすかおもう")
+
+    def test_postfix_romaji_counts_host_kana_and_restores_the_old_suffix(self):
+        native.is_typing_mode = True
+        sent, erased = [], []
+        self.adapter.output.output = self.adapter.output.output._replace(
+            send_string=sent.append, send_backspaces=erased.append)
+        self.stroke("TKA-NA*", "AU-*", "-U")
+        self.assertEqual(sent, ["hanasu", "shiteomou", "su"])
+        self.assertEqual(erased, [1, 5])
+
+    def test_postfix_with_held_strokes_and_flush_boundary(self):
+        for depth in (1, 2):
+            with self.subTest(depth=depth):
+                self.make_engine()
+                self.adapter.stroke_delay = depth
+                self.stroke("TKA-NA*", "AU-*", "-U")
+                self.assertEqual(self.stroke("-n"), "はなす")
+                self.assertEqual(self.stroke("AU-*", "-n"), "はなすおもう")
+                self.make_engine()
+                self.adapter.stroke_delay = depth
+                self.assertEqual(self.stroke("TKA-NA*", "AU-*", "-n"), "はなしておもう")
+                self.assertEqual(self.stroke("-U"), "はなす")
+
+    def test_small_undo_history_also_keeps_each_held_stroke(self):
+        self.translator.remove_listener(self.adapter.format)
+        self.translator.add_listener(self.formatter.format)
+        self.translator.set_min_undo_length(1)
+        engine = SimpleNamespace(
+            _formatter=self.formatter, _translator=self.translator, config={"undo_levels": 1}
+        )
+        with patch.dict(os.environ, {"MEJIRO_STROKE_DELAY": "3"}):
+            extension = EngineExtension(engine)
+            extension.start()
+            try:
+                self.assertEqual(self.stroke("KA-", "SI-", "TU-", "TA-"), "か")
+                self.translator.set_min_undo_length(1)
+                self.assertEqual(self.stroke("-U", "-U", "-U"), "か")
+                self.assertFalse(extension.adapter.held)
+                self.assertEqual(self.stroke("-U"), "")
+            finally:
+                extension.stop()
+
+    def test_releasing_fifo_and_undo_before_send(self):
+        self.adapter.stroke_delay = 2
+        self.assertEqual(self.stroke("KA-"), "")
+        self.assertEqual(self.stroke("SI-"), "")
+        self.assertEqual(self.stroke("TU-"), "か")
+        self.assertEqual(self.stroke("-U"), "か")
+        self.assertEqual(self.stroke("-n"), "かし")
+        self.assertEqual(self.stroke("-U"), "か")
+        self.stroke("-n")
+        self.assertEqual(self.output.combos[-1:], ["Return"])
+
     def test_one_hand_switching_and_opposite_hand_fallback(self):
         self.assertEqual(self.stroke("#STKNYIAUntk-", "#KAU-"), "こと")
         self.assertEqual(self.stroke("-STKNYIAUntk*", "-TAU*", "-U"), "ことところう")
@@ -106,7 +182,7 @@ class ParticleTests(unittest.TestCase):
         ]:
             with self.subTest(switch=switch):
                 self.make_engine()
-                self.assertEqual(self.stroke(switch, *strokes), "きけきんけつときけるてるてない")
+                self.assertEqual(self.stroke(switch, *strokes), "きけきんけつときけててててない")
 
     def test_one_hand_undo_and_backspace_keep_selected_hand(self):
         for switch, kana, undo, backspace in [
@@ -141,7 +217,7 @@ class ParticleTests(unittest.TestCase):
                 self.assertEqual(self.translator.get_state().translations[-1]._mejiro_body, "った")
 
     def test_left_symbol_key_is_the_one_hand_abbreviation_key(self):
-        self.assertEqual(self.stroke("#STKNYIAUntk-", "#-", "#n-", "#KAUntk-"), "するしないことは")
+        self.assertEqual(self.stroke("#STKNYIAUntk-", "#-", "#n-", "#KAUntk-"), "しないことは")
 
     def test_one_hand_romaji_keeps_pending_sokuon_across_switch(self):
         native.is_typing_mode = True
@@ -344,7 +420,7 @@ class ParticleTests(unittest.TestCase):
         self.assertFalse(native.is_typing_mode)
         self.assertFalse(recording.active_recording_macros)
         self.assertEqual(self.stroke("KN-K"), "きぎく")
-        self.assertEqual(self.stroke("KU-", "-U", "KN-K"), "きぎくぎく")
+        self.assertEqual(self.stroke("KU-", "-U", "KN-K"), "きぎいてぎく")
 
     def test_native_user_map_typing_uses_rust(self):
         native.USERS_MAP["n-*"] = "あめりか"
