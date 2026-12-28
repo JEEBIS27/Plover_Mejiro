@@ -24,6 +24,9 @@ pub fn plover_body(output: &Output) -> Result<Text<2048>> {
             Key::ShiftEnd => "Shift_L(End)",
             Key::ShiftReturn => "Shift_L(Return)",
             Key::CtrlReturn => "Ctrl_L(Return)",
+            Key::F6 => "F6",
+            Key::F7 => "F7",
+            Key::F8 => "F8",
             Key::F13 => "F13",
             Key::F14 => "F14",
             Key::Shift0 => "Shift(0)",
@@ -60,12 +63,22 @@ mod tests {
     #[test]
     fn ime_commands_select_optional_system_before_off() {
         for (stroke, expected) in [
-            ("#-t", "}{PLOVER:MEJIRO_IME:on}{"),
+            ("#-t*", "}{PLOVER:MEJIRO_IME:on}{"),
+            ("#n-n*", "}{#Shift_L(Return)}{"),
+            ("#k-n*", "}{#Ctrl_L(Return)}{"),
             (
-                "#-k",
+                "#-k*",
                 "}{PLOVER:MEJIRO_ALTERNATE:Phonetix}{}{PLOVER:MEJIRO_IME:off}{",
             ),
         ] {
+            let translation = translate(stroke, State::default(), true).unwrap();
+            assert_eq!(plover_body(&translation.output).unwrap().as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn kana_conversion_uses_function_keys() {
+        for (stroke, expected) in [("#-n", "}{#F6}{"), ("#n-", "}{#F7}{"), ("#n-n", "}{#F8}{")] {
             let translation = translate(stroke, State::default(), true).unwrap();
             assert_eq!(plover_body(&translation.output).unwrap().as_str(), expected);
         }

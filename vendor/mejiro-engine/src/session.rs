@@ -1,5 +1,4 @@
 use super::*;
-use crate::recording::ExternalLog;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventKind {
@@ -45,20 +44,13 @@ const EMPTY_ENTRY: Entry = Entry {
 
 /// Firmware-style runtime. Plover may instead use `translate` and keep snapshots
 /// in its own confirmed formatting history. H is the maximum undo depth.
-/// Recording controls and mode toggles do not themselves become undo entries.
-/// Macro contents are an explicit recording log; undo does not edit that log.
+/// Mode toggles do not become undo entries.
 pub struct Session<const H: usize = 20> {
     state: State,
     history: [Entry; H],
     start: usize,
     len: usize,
     serial: u64,
-    macros: [Output; 7],
-    external: [ExternalLog; 7],
-    replayed_external: ExternalLog,
-    active: [bool; 7],
-    order: [u8; 7],
-    order_len: usize,
     typing_mode: Mode,
     eager_romaji_sokuon: bool,
     rules: RuleStore,
@@ -78,12 +70,6 @@ impl<const H: usize> Session<H> {
             start: 0,
             len: 0,
             serial: 0,
-            macros: [Output::new(); 7],
-            external: [ExternalLog::new(); 7],
-            replayed_external: ExternalLog::new(),
-            active: [false; 7],
-            order: [0; 7],
-            order_len: 0,
             typing_mode: Mode::Romaji,
             eager_romaji_sokuon: false,
             rules: RuleStore::new(),
@@ -140,6 +126,10 @@ impl<const H: usize> Session<H> {
         self.reset();
     }
     pub fn preview(&self, raw: &str, include_commands: bool) -> Result<Translation> {
+        let include_commands = include_commands
+            && self
+                .acknowledged_postfix()
+                .is_none_or(|pending| pending.uses_commands(raw));
         let mut result = translate_with_rules(raw, self.state, include_commands, &self.rules)?;
         if result.request == Request::Output {
             self.finish_sokuon(&mut result.output, &mut result.next)?;
@@ -165,54 +155,6 @@ impl<const H: usize> Session<H> {
     pub fn history_len(&self) -> usize {
         self.len
     }
-    pub fn recording(&self, index: usize) -> Option<bool> {
-        self.active.get(index).copied()
-    }
-    pub fn recorded(&self, index: usize) -> Option<&Output> {
-        self.macros.get(index)
-    }
-    pub fn recorded_external(&self, index: usize) -> Option<&[RecordedEvent]> {
-        self.external.get(index).map(ExternalLog::as_slice)
-    }
-    pub fn replayed_external(&self) -> &[RecordedEvent] {
-        self.replayed_external.as_slice()
-    }
-    /// Append already-sent keyboard output to every active recorder, atomically.
-    /// No host output, linguistic translation, or replay happens here.
-    pub fn record_external(&mut self, events: &[HidEvent]) -> Result<()> {
-        if events.iter().any(|e| !e.valid()) {
-            return Err(Error::InvalidState);
-        }
-        for i in 0..7 {
-            if self.active[i] && !self.external[i].fits(events.len()) {
-                return Err(Error::Capacity);
-            }
-        }
-        for i in 0..7 {
-            if self.active[i] {
-                for event in events {
-                    self.external[i].push(RecordedEvent {
-                        byte_offset: self.macros[i].text.len as u16,
-                        operation_index: self.macros[i].count as u8,
-                        reserved: 0,
-                        event: *event,
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-    /// Fail closed after a host-side recording overflow; never replay a prefix
-    /// as if it were the complete recording. Unrelated saved macros survive.
-    pub fn abort_recordings(&mut self) {
-        for i in 0..7 {
-            if self.active[i] {
-                self.macros[i] = Output::new();
-                self.external[i] = ExternalLog::new();
-                self.stop(i);
-            }
-        }
-    }
     /// Select the typing-game mode. Toggling typing uses this selection.
     pub fn set_typing_mode(&mut self, mode: Mode) -> Result<()> {
         if mode == Mode::Kana {
@@ -228,7 +170,7 @@ impl<const H: usize> Session<H> {
         Ok(())
     }
     /// Explicit boundary when external editing/IME changes make receipts stale.
-    /// Keep recorded macros and user mode settings; clear linguistic state.
+    /// Keep user mode settings; clear linguistic state.
     pub fn reset(&mut self) {
         self.break_postfix();
         self.state.context = Context::Unknown;
@@ -248,51 +190,20 @@ impl<const H: usize> Session<H> {
         entry.receipt = Some(erase_units);
         Ok(())
     }
-    fn stop(&mut self, index: usize) {
-        self.active[index] = false;
-        if let Some(pos) = self.order[..self.order_len]
-            .iter()
-            .position(|n| *n as usize == index)
-        {
-            self.order.copy_within(pos + 1..self.order_len, pos);
-            self.order_len -= 1;
-        }
-    }
-    fn emit(&mut self, output: Output, next: State) -> Result<Event> {
-        self.emit_recorded(output, next, &[], None, None)
-    }
-    fn emit_recorded(
+    fn emit(
         &mut self,
         output: Output,
         next: State,
-        external: &[RecordedEvent],
-        exclude: Option<usize>,
         rewrite: Option<(u32, u8, u8)>,
     ) -> Result<Event> {
-        // Validate every active recorder before changing any state.
-        let mut updated = [None; 7];
-        for (i, slot) in updated.iter_mut().enumerate() {
-            if self.active[i] && exclude != Some(i) {
-                if !self.external[i].fits(external.len()) {
-                    return Err(Error::Capacity);
-                }
-                let mut value = self.macros[i];
-                if let Some((erased, _, _)) = rewrite {
-                    for _ in 0..erased {
-                        value.push_key(Key::Backspace)?;
-                    }
-                }
-                value.append(&output)?;
-                *slot = Some(value);
-            }
-        }
         let before = self.state;
-        let barrier = !external.is_empty()
-            || output
-                .operations()
-                .iter()
-                .any(|op| !matches!(op.key, Key::Shift0 | Key::Return | Key::Space | Key::Tab));
-        let changed = !output.is_empty() || next != before;
+        let barrier = output
+            .operations()
+            .iter()
+            .any(|op| !matches!(op.key, Key::Shift0 | Key::Return | Key::Space | Key::Tab));
+        let changed = !output.is_empty()
+            || next != before
+            || rewrite.is_some_and(|(removed, _, _)| removed != 0);
         let ticket = if changed && !barrier && H > 0 {
             self.serial = self.serial.wrapping_add(1);
             let entry = Entry {
@@ -324,12 +235,6 @@ impl<const H: usize> Session<H> {
         }
         self.state = next;
         self.break_postfix();
-        for (i, value) in updated.into_iter().enumerate() {
-            if let Some(v) = value {
-                self.external[i].append(external, self.macros[i].text.len, self.macros[i].count);
-                self.macros[i] = v;
-            }
-        }
         Ok(Event {
             kind: EventKind::Emit,
             output,
@@ -338,16 +243,20 @@ impl<const H: usize> Session<H> {
             inserted_units: rewrite.map(|(_, inserted, _)| inserted),
         })
     }
-    fn process_output(&mut self, raw: &str, t: Translation) -> Result<Event> {
-        if !self.postfix_enabled || H == 0 {
-            return self.emit(t.output, t.next);
-        }
-        let previous = self.postfix.filter(|_| {
+    pub fn acknowledged_postfix(&self) -> Option<postfix::Pending> {
+        self.postfix.filter(|_| {
             self.len != 0
                 && self.history[(self.start + self.len - 1) % H]
                     .receipt
                     .is_some()
-        });
+        })
+    }
+
+    fn process_output(&mut self, raw: &str, t: Translation) -> Result<Event> {
+        if !self.postfix_enabled || H == 0 {
+            return self.emit(t.output, t.next, None);
+        }
+        let previous = self.acknowledged_postfix();
         let update = postfix::advance(raw, self.state, &self.rules, previous.as_ref())?;
         let event = if let (Some(old), Some(edit)) = (previous, update.replacement) {
             let mut output = Output::new();
@@ -358,24 +267,21 @@ impl<const H: usize> Session<H> {
             self.finish_sokuon(&mut output, &mut next)?;
             let removed = old.text()[edit.common_bytes..].chars().count() as u32;
             let inserted = edit.suffix().chars().count() as u8;
-            self.emit_recorded(
+            self.emit(
                 output,
                 next,
-                &[],
-                None,
                 Some((removed, inserted, edit.common_bytes as u8)),
             )?
         } else {
-            self.emit(t.output, t.next)?
+            self.emit(t.output, t.next, None)?
         };
         self.postfix = update.pending;
         Ok(event)
     }
 
     /// A host dictionary override is literal text with unknown grammar. It
-    /// still participates in typing conversion, undo, repeat, and recording.
+    /// still participates in typing conversion, undo, and repeat.
     pub fn process_override(&mut self, text: &str) -> Result<Event> {
-        self.replayed_external = ExternalLog::new();
         let mut output = Output::new();
         output.push_text(text)?;
         let mut next = self.state;
@@ -384,7 +290,7 @@ impl<const H: usize> Session<H> {
         if !output.is_empty() {
             next.context = Context::Unknown;
         }
-        self.emit(output, next)
+        self.emit(output, next, None)
     }
     /// Process a real input. Dictionary searches must call `translate`, not this.
     /// Before undo the host must acknowledge the number of units it can erase.
@@ -396,7 +302,6 @@ impl<const H: usize> Session<H> {
         Ok(event)
     }
     fn process_translation(&mut self, raw: &str, t: Translation) -> Result<Event> {
-        self.replayed_external = ExternalLog::new();
         let control = Event {
             kind: EventKind::Control,
             output: Output::new(),
@@ -464,7 +369,7 @@ impl<const H: usize> Session<H> {
                 let output = self.history[(self.start + self.len - 1) % H].output;
                 let mut next = self.state;
                 next.context = output.context;
-                self.emit(output, next)
+                self.emit(output, next, None)
             }
             Request::ToggleTyping => {
                 self.break_postfix();
@@ -475,44 +380,8 @@ impl<const H: usize> Session<H> {
                 };
                 Ok(control)
             }
-            Request::ToggleRecording(i) => {
-                self.break_postfix();
-                let i = i as usize;
-                if self.active[i] {
-                    self.stop(i);
-                } else {
-                    self.macros[i] = Output::new();
-                    self.external[i] = ExternalLog::new();
-                    self.active[i] = true;
-                    self.order[self.order_len] = i as u8;
-                    self.order_len += 1;
-                }
-                Ok(control)
-            }
-            Request::StopRecording => {
-                self.break_postfix();
-                if self.order_len > 0 {
-                    let i = self.order[self.order_len - 1] as usize;
-                    self.stop(i);
-                }
-                Ok(control)
-            }
-            Request::Replay(i) => {
-                let mut output = self.macros[i as usize];
-                let external = self.external[i as usize];
-                // A recording is literal already-rendered output, not a fresh
-                // linguistic analysis of the last word it happens to contain.
-                output.context = Context::Unknown;
-                let mut next = self.state;
-                if !output.is_empty() || !external.as_slice().is_empty() {
-                    next.context = Context::Unknown;
-                }
-                let result =
-                    self.emit_recorded(output, next, external.as_slice(), Some(i as usize), None);
-                if result.is_ok() {
-                    self.replayed_external = external;
-                }
-                result
+            Request::ToggleRecording(_) | Request::StopRecording | Request::Replay(_) => {
+                Err(Error::InvalidState)
             }
         }
     }

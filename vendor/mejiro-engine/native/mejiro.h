@@ -12,8 +12,7 @@ extern "C" {
  * Its high nibble stores input mode: both=0, left=1, right=2.
  * Context: unknown, nominalizable, incomplete, attributive_na,
  * question_predicate, noun, place, indefinite_noun, question_particle (0..8).
- * Mode: kana=0, romaji=1, JIS=2. pending_sokuon is 0 or 1.
- * Macro indices: n,t,k,nt,nk,tk,ntk (0..6). */
+ * Mode: kana=0, romaji=1, JIS=2. pending_sokuon is 0 or 1. */
 typedef struct { uint8_t vowel, context, mode, pending_sokuon; } mejiro_state;
 typedef enum {
     MEJIRO_KEY_NONE, MEJIRO_RETURN, MEJIRO_SPACE, MEJIRO_TAB, MEJIRO_BACKSPACE,
@@ -22,10 +21,10 @@ typedef enum {
     MEJIRO_SHIFT_RIGHT, MEJIRO_SHIFT_UP, MEJIRO_SHIFT_HOME, MEJIRO_SHIFT_END,
     MEJIRO_SHIFT_RETURN, MEJIRO_CTRL_RETURN, MEJIRO_F13, MEJIRO_F14,
     MEJIRO_SHIFT_0, MEJIRO_SELECT_ALTERNATE_SYSTEM, /* optional host-selected system */
-    MEJIRO_IME_ON, MEJIRO_IME_OFF
+    MEJIRO_IME_ON, MEJIRO_IME_OFF, MEJIRO_F6, MEJIRO_F7, MEJIRO_F8
 } mejiro_key;
 typedef struct { uint16_t byte_offset; uint8_t key, reserved; } mejiro_operation;
-/* Additive host-recording API; existing translation/event ABI stays unchanged.
+/* Legacy ABI. HID input is validated and discarded. Replay count is zero.
  * HID pages: keyboard=7, consumer=12, system=1. kind: mods=0, down=1, up=2.
  * Standard HID modifier bits. All reserved fields must be zero. */
 typedef struct { uint16_t usage; uint8_t page, mods, kind, reserved; } mejiro_hid_event;
@@ -43,13 +42,13 @@ typedef struct {
     uint8_t dynamic_particle, reserved;
 } mejiro_translation;
 /* Firmware core. Text is length-delimited, not NUL-terminated. Requests:
- * output=0, undo=1, repeat=2, toggle_typing=3, toggle_record=4, stop=5, replay=6.
+ * output=0, undo=1, repeat=2, toggle_typing=3. Values 4..6 are reserved.
  * Returns 0 on success, -1 invalid input, -2 capacity. */
 int32_t mejiro_core_translate(const uint8_t *, size_t, const mejiro_state *,
                               uint8_t include_commands, mejiro_translation *);
 /* Opaque runtime storage is caller-owned, must have the reported size and
  * alignment, and must be initialized before use. No allocator is required.
- * Context/state/undo/repeat/recording are shared with Rust Session<20>.
+ * Context/state/undo/repeat are shared with Rust Session<20>.
  * An undo with no history returns kind=1 and erase_units=2.
  * Rewrite emits erase_units backspaces before text. Kind 3 restores the
  * previous suffix after erase_units backspaces. */
@@ -70,7 +69,7 @@ int32_t mejiro_core_session_set_typing_mode(uint8_t *session, uint8_t mode);
 /* Runtime dictionary overlay. Kinds: user=0, general=1,
  * general-left=2, general-right=3, verb=4. General context 0 infers
  * grammar from the word; 1..8 use an explicit context.
- * Each edit clears linguistic state/history, retaining macros and mode.
+ * Each edit clears linguistic state/history, retaining mode.
  * Host owns persistence: enumerate entries and restore them after init.
  * set/hide/clear return 0, -1 invalid, -2 full/too long.
  * get returns 0 or -3 when index is beyond the overlay length. */

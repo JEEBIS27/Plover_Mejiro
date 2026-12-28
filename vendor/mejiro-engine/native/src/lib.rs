@@ -270,8 +270,14 @@ mod tests {
     use super::*;
     #[test]
     fn plover_preview_reports_controls_and_atomic_errors() {
-        for (raw, expected, control) in [("TNYIUntk-", "どぅー", 0), ("#", "", 2), ("#n*", "", 4)]
-        {
+        for (raw, expected, control) in [
+            ("TNYIUntk-", "どぅー", 0),
+            ("#", "", 2),
+            ("#n*", "している", 0),
+            ("#-*", "", 3),
+            ("#*", "", 3),
+            ("#n-U*", "うっている", 0),
+        ] {
             let state = NativeState::default();
             let mut next = state;
             let mut output = [0u8; 2048];
@@ -290,6 +296,7 @@ mod tests {
             };
             assert_eq!(rc, 0);
             assert_eq!(request, control);
+            assert_eq!(argument, 0);
             assert_eq!(&output[..expected.len()], expected.as_bytes());
             assert_eq!(output[expected.len()], 0);
         }

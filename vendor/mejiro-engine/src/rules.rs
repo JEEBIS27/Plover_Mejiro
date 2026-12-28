@@ -1,5 +1,5 @@
 use super::*;
-use crate::conjugation::Conjugation;
+use crate::conjugation::{Conjugation, stroke_ending, voiced_suffix};
 use crate::ime::{self, SegmentKind as Kind, Trace, VerbClass as Class, VerbInfo};
 fn particle_index(p: &str) -> usize {
     PARTICLE_KEY_LIST.iter().position(|s| *s == p).unwrap()
@@ -72,70 +72,48 @@ fn choose_he(context: Context, right: &str) -> &'static str {
     };
     if ka { "か" } else { "へ" }
 }
-pub fn particle(left: &str, right: &str, context: Context) -> Result<Output> {
+/// Resolve a pair of thumb groups on the unshifted particle layer.
+pub fn particle(left: &str, right: &str, _context: Context) -> Result<Output> {
+    thumb_output(left, right, false)
+}
+
+fn thumb_output(left: &str, right: &str, shifted: bool) -> Result<Output> {
     if !PARTICLE_KEY_LIST.contains(&left) || !PARTICLE_KEY_LIST.contains(&right) {
         return Err(Error::InvalidStroke);
     }
-    let mut out = Output::new();
-    let key = small_key(&[left, "-", right])?;
-    match key.as_str() {
-        "-n" => out.push_key(Key::Return)?,
-        "n-" => out.push_key(Key::Space)?,
-        "n-n" => out.push_key(Key::Tab)?,
+    let mut output = Output::new();
+    output.context = Context::Incomplete;
+    match (left, right, shifted) {
+        ("", "n", false) => output.push_key(Key::Return)?,
+        ("n", "", false) => output.push_key(Key::Space)?,
+        ("n", "n", false) => output.push_key(Key::Tab)?,
+        ("", "n", true) => output.push_key(Key::F6)?,
+        ("n", "", true) => output.push_key(Key::F7)?,
+        ("n", "n", true) => output.push_key(Key::F8)?,
+        ("", "nt", true) => output.push_text("…")?,
+        ("", "nk", true) => output.push_text("・")?,
+        ("n", "nt", true) => output.push_text("〜")?,
+        ("n", "nk", true) => output.push_text("ー")?,
+        ("n", "ntk", true) => output.push_fixed_hiragana('っ')?,
         _ => {
-            if let Some(text) = get(PARTICLE_EXCEPTIONS, key.as_str()) {
-                out.push_text(text)?;
-            } else {
-                let l = if left == "ntk" {
-                    choose_he(context, right)
-                } else {
-                    L_PARTICLE[particle_index(left)]
-                };
-                let r = R_PARTICLE[particle_index(right.strip_prefix('n').unwrap_or(right))];
-                if matches!(left, "n" | "") && right == "ntk" {
-                    out.push_text(R_PARTICLE[particle_index(right)])?;
-                    if left == "n" {
-                        out.push_text("、")?;
-                    }
-                } else if left == "n" && !right.is_empty() {
-                    out.push_text(r)?;
-                    out.push_text("、")?;
-                } else if !left.is_empty() && matches!(right, "k" | "nk") {
-                    if left == "k" {
-                        out.push_text("の")?;
-                        out.push_text(l)?;
-                        out.text = Text::of(
-                            if matches!(context, Context::Nominalizable | Context::AttributiveNa) {
-                                "のが"
-                            } else {
-                                "な"
-                            },
-                        )?;
-                    } else if left == "t"
-                        || matches!(context, Context::Nominalizable | Context::AttributiveNa)
-                    {
-                        out.push_text("の")?;
-                        out.push_text(l)?;
-                    } else {
-                        out.push_text(l)?;
-                        out.push_text("の")?;
-                    }
-                    if right.contains('n') {
-                        out.push_text("、")?;
-                    }
-                } else {
-                    out.push_text(l)?;
-                    out.push_text(r)?;
-                    if right.contains('n') {
-                        out.push_text("、")?;
-                    }
-                }
+            let text = PARTICLE_GRID[particle_index(left)][particle_index(right)];
+            output.context = particle_context(text);
+            output.push_text(text)?;
+            if shifted && !text.is_empty() {
+                output.push_text("、")?;
+                output.context = Context::Incomplete;
             }
         }
     }
-    out.context = particle_context(out.text.as_str());
-    Ok(out)
+    Ok(output)
 }
+
+// Enter, Space, and Tab keep their nominal copulas even on the shifted layer.
+fn attached_particle(left: &str, right: &str, shifted: bool) -> Result<Output> {
+    let copula = matches!((left, right), ("", "n") | ("n", "") | ("n", "n"));
+    thumb_output(left, right, shifted && !copula)
+}
+
 fn particle_context(text: &str) -> Context {
     if text == "な" {
         Context::AttributiveNa
@@ -151,7 +129,7 @@ fn attached_context(left: &str, right: &str, p: &Output, base: Context) -> Conte
     } else if left == "n" && matches!(right, "" | "n") {
         Context::Nominalizable
     } else {
-        particle_context(p.text.as_str())
+        p.context
     }
 }
 fn verb_context(left: &str, right: &str, desu: bool) -> Context {
@@ -164,8 +142,11 @@ fn verb_context(left: &str, right: &str, desu: bool) -> Context {
             Context::Incomplete
         };
     }
-    if left == "ntk" && matches!(right, "k" | "ntk") {
+    if left == "ntk" && matches!(right, "k" | "nk" | "ntk") {
         return Context::QuestionPredicate;
+    }
+    if left == "t" && matches!(right, "k" | "tk" | "nt" | "nk") {
+        return Context::Incomplete;
     }
     if matches!(left, "nt" | "tk" | "ntk") {
         let is_complete = NOMINALIZABLE_EXCEPTIONS
@@ -183,10 +164,18 @@ fn verb_context(left: &str, right: &str, desu: bool) -> Context {
     }
 }
 pub(crate) fn fixed_ending(key: &str, s: &Stroke<'_>) -> Option<FixedEnding> {
-    if !s.hyphen || s.hash || s.star {
+    if !s.hyphen || s.star || (s.hash && s.left.particle.is_empty() && s.right.particle.is_empty())
+    {
         return None;
     }
     get(FIXED_ENDINGS, key).copied()
+}
+
+// The empty right-hand entry normally exposes the left abbreviation alone.
+// Left-hand ST remains available as a prefix in longer compounds, and STIU-STN*
+// belongs to the explicitly registered verb 類する.
+pub(crate) fn builtin_general_pair(left: &str, right: &str) -> bool {
+    right != "STN" || !matches!(left, "ST" | "STIU")
 }
 
 fn general_abbreviation(
@@ -204,6 +193,30 @@ fn general_abbreviation(
     } else {
         None
     };
+    if let Some(ending) = ending
+        && let Some(base) = ending.adjective
+        && s.left.particle.is_empty()
+        && let Some(form) = ime::AdjectiveEnding::from_thumb(s.right.particle)
+    {
+        let stem = ending
+            .reading
+            .strip_suffix(base.suffix())
+            .ok_or(Error::InvalidStroke)?;
+        let mut output = Output::new();
+        output.push_text(stem)?;
+        output.push_text(form.suffix())?;
+        if s.hash {
+            output.push_text("、")?;
+        }
+        output.context = form.context();
+        ime::mark_fixed_ending(
+            trace,
+            output.text.as_str().len(),
+            output.context,
+            Some(form),
+        )?;
+        return Ok(Some(output));
+    }
     let builtin = if direct.is_none() {
         get(ABSTRACT_MAP, full.as_str()).copied().or_else(|| {
             if s.star {
@@ -244,9 +257,13 @@ fn general_abbreviation(
         } else {
             get(ABSTRACT_MAP_RIGHT, rk.as_str()).copied()
         };
-        // The built-in combination would hide the explicitly spelled 類する.
-        if left.is_none() && right.is_none() && lk.as_str() == "STIU" && rk.as_str() == "STN" {
-            return Ok(None);
+        if left.is_none() && right.is_none() && !builtin_general_pair(lk.as_str(), rk.as_str()) {
+            // Retire ST-STN* rather than reinterpret it as unregistered らする.
+            let retired = lk.as_str() == "ST"
+                && !rules
+                    .find(RuleKind::Verb, key)
+                    .is_some_and(|entry| !entry.hidden);
+            return Ok(retired.then(Output::new));
         }
         if let (Some(l), Some(r)) = (left_word, right_word) {
             let l = match (l, r) {
@@ -291,7 +308,7 @@ fn general_abbreviation(
                 Context::AttributiveNa
             } else if QUESTION_PARTICLES.contains(&head) {
                 Context::QuestionParticle
-            } else if head == "ただ" {
+            } else if matches!(head, "ただ" | "って" | "とか") {
                 Context::Incomplete
             } else {
                 Context::Noun
@@ -304,8 +321,8 @@ fn general_abbreviation(
     } else {
         (left, right)
     };
-    let p = particle(left, right, context)?;
-    // Use the resolved particle, since the same thumb keys can also produce な or のが.
+    let p = attached_particle(left, right, s.hash)?;
+    // Alternate abbreviation readings depend on the resolved suffix.
     let suffix = p.text.as_str().trim_end_matches('、');
     let reading = if builtin.is_some() {
         match key {
@@ -347,12 +364,18 @@ fn general_abbreviation(
         push_predicate_segment(&mut output, trace, "の", Kind::Particle, Context::Noun)?;
     }
     let suffix_start = output.text.as_str().len();
-    append_attached(&mut output, &p)?;
+    append_attached(&mut output, &p, s.hash)?;
     ime::mark(
         trace,
         suffix_start,
         output.text.as_str().len(),
-        if copula { Kind::Copula } else { Kind::Particle },
+        if p.fixed_hiragana_bytes != 0 {
+            Kind::FixedKana
+        } else if copula {
+            Kind::Copula
+        } else {
+            Kind::Particle
+        },
         if nominalize {
             output.context
         } else {
@@ -376,7 +399,7 @@ fn abbreviation_predicate(
     let (suffix, desu) = match r.consonant {
         "TN" => (value(DESU, r.particle), true),
         "SN" if !s.star => {
-            let Some(suffix) = get(JA_NAI, r.particle).copied() else {
+            let Some(suffix) = get(DA, r.particle).copied() else {
                 return Ok(None);
             };
             (suffix, false)
@@ -389,13 +412,46 @@ fn abbreviation_predicate(
     let mut output = Output::new();
     output.context = if desu {
         verb_context(l.particle, r.particle, true)
-    } else if matches!(r.particle, "" | "t") {
+    } else if matches!(r.particle, "" | "t" | "n" | "nt") {
         Context::Nominalizable
     } else {
         Context::Incomplete
     };
 
-    if !s.star && matches!((cv, l.particle), ("", "n") | ("N", "n") | ("NA", "n")) {
+    let explanatory_verb = match cv {
+        "K" => Some(("K-", KAHEN_LIST[5], Class::Kuru, None)),
+        "S" => Some(("S-", SAHEN_LIST[5], Class::Suru, Some(0))),
+        _ => None,
+    };
+    if desu
+        && !s.hash
+        && !s.star
+        && matches!(l.particle, "" | "n")
+        && let Some((key, word, class, stem_bytes)) = explanatory_verb
+        && rules.find(RuleKind::General, key).is_none()
+    {
+        output.push_text(word)?;
+        ime::mark(
+            trace,
+            0,
+            word.len(),
+            Kind::Verb,
+            Context::Unknown,
+            Some(VerbInfo {
+                class: Some(class),
+                stem_bytes,
+                form: 5,
+            }),
+        )?;
+        let particle = if l.particle == "n" { "ん" } else { "の" };
+        push_predicate_segment(
+            &mut output,
+            trace,
+            particle,
+            Kind::Particle,
+            Context::Incomplete,
+        )?;
+    } else if !s.star && matches!((cv, l.particle), ("", "n") | ("N", "n") | ("NA", "n")) {
         let (prefix, kind) = match cv {
             "" => ("ん", Kind::Particle),
             "N" => ("なん", Kind::Particle),
@@ -433,13 +489,27 @@ fn abbreviation_predicate(
         } else {
             return Ok(None);
         };
-        if !s.star {
-            let prefix = match l.particle {
+        let prefix = if s.star {
+            ""
+        } else {
+            match l.particle {
                 "t" | "nt" => "って",
                 "k" | "nk" => "いう",
                 "tk" | "ntk" => "っていう",
                 _ => "",
-            };
+            }
+        };
+        // だから introduces a clause on its own. After quoted speech the
+        // preceding verb supplies the clause that the causal から follows.
+        let (prefix, reading, kind, lexical_context) = match (prefix, word) {
+            ("って", "だから") => ("っていう", "から", Kind::Particle, Context::Incomplete),
+            ("いう" | "っていう", "だから") => {
+                (prefix, "から", Kind::Particle, Context::Incomplete)
+            }
+            (_, "なに") => (prefix, "なん", Kind::GeneralAbbreviation, lexical_context),
+            _ => (prefix, word, Kind::GeneralAbbreviation, lexical_context),
+        };
+        if !prefix.is_empty() {
             push_predicate_segment(
                 &mut output,
                 trace,
@@ -448,14 +518,7 @@ fn abbreviation_predicate(
                 Context::Incomplete,
             )?;
         }
-        let reading = if word == "なに" { "なん" } else { word };
-        push_predicate_segment(
-            &mut output,
-            trace,
-            reading,
-            Kind::GeneralAbbreviation,
-            lexical_context,
-        )?;
+        push_predicate_segment(&mut output, trace, reading, kind, lexical_context)?;
         if !s.star && l.particle.contains('n') {
             push_predicate_segment(
                 &mut output,
@@ -496,25 +559,32 @@ fn conjugate(
     suffix: &str,
     voiced: bool,
 ) -> Result<Text> {
-    let base = get(row, consonant).ok_or(Error::InvalidStroke)?[index];
-    let text = join(&[base, suffix])?;
-    if voiced && index == 6 {
-        let choices = if consonant == "g" {
-            [("いて", "いで"), ("いた", "いだ")]
-        } else if matches!(consonant, "n" | "b" | "m") {
-            [("んて", "んで"), ("んた", "んだ")]
-        } else {
-            [("", ""), ("", "")]
-        };
-        for (from, to) in choices {
-            if !from.is_empty()
-                && let Some(tail) = text.as_str().strip_prefix(from)
-            {
-                return join(&[to, tail]);
-            }
-        }
+    let forms = get(row, consonant).ok_or(Error::InvalidStroke)?;
+    let (index, suffix) = match (voiced, index, suffix) {
+        (false, 8, "ゃ") if forms.len() == 11 => (4, "りゃ"),
+        (_, 10, "よ") if forms.len() == 11 => (4, "よ"),
+        (_, 10, "よ") => (10, ""),
+        (true, 9, "られる") => (9, "る"),
+        (false, 9, "られる") if forms.len() == 11 => (4, "られる"),
+        (false, 9, "られる") => (9, "る"),
+        (false, 0, "される") if forms.len() == 11 => (2, "せられる"),
+        _ => (index, suffix),
+    };
+    let base = match index {
+        10 if forms.len() == 10 => forms.get(8),
+        8 if voiced && suffix == "ゃ" => forms.get(4),
+        _ => forms.get(index),
     }
-    Ok(text)
+    .copied()
+    .ok_or(Error::InvalidStroke)?;
+    if voiced
+        && index == 6
+        && matches!(consonant, "g" | "n" | "b" | "m")
+        && let Some((voiced, rest)) = voiced_suffix(suffix)
+    {
+        return join(&[base, voiced, rest]);
+    }
+    join(&[base, suffix])
 }
 fn registered_verb(stem: &str, conjugation: Conjugation, i: usize, suffix: &str) -> Result<Text> {
     let prefix = conjugation
@@ -553,8 +623,8 @@ fn observed_registered(
     let conjugation = Conjugation::from_row(row).ok_or(Error::InvalidStroke)?;
     // Keep the existing bare honorific stroke as the imperative. A
     // continuative with an attachment (e.g. ながら) still uses form 4.
-    let i = if conjugation.class() == Class::GodanRHonorific && i == 4 && suffix.is_empty() {
-        10
+    let i = if i == 4 && suffix.is_empty() {
+        conjugation.bare_continuative_stroke_form()
     } else {
         i
     };
@@ -585,7 +655,12 @@ fn observed_fixed_suru(
     suffix: &str,
     trace: &mut Option<&mut Trace>,
 ) -> Result<Text> {
-    let text = join(&[stem, SAHEN_LIST[i], suffix])?;
+    let text = registered_verb(
+        stem,
+        Conjugation::from_row("sh").ok_or(Error::InvalidStroke)?,
+        i,
+        suffix,
+    )?;
     ime::mark(
         trace,
         0,
@@ -611,7 +686,7 @@ fn verb(
 ) -> Result<Text> {
     let l = s.left.particle;
     let r = s.right.particle;
-    let (i, suffix) = AUXILIARIES[particle_index(l) * 8 + particle_index(r)];
+    let (i, suffix) = stroke_ending(s, InputMode::Both).ok_or(Error::InvalidStroke)?;
     let rc = value(CONSONANTS, s.right.consonant);
     let rc = if rc.is_empty() { "w" } else { rc };
     if s.star
@@ -701,7 +776,12 @@ fn verb(
             return observed_fixed_suru(left, i, suffix, trace);
         }
         return observed_verb(
-            join(&[left, SAHEN_LIST[i], suffix])?,
+            registered_verb(
+                left,
+                Conjugation::from_row("sh").ok_or(Error::InvalidStroke)?,
+                i,
+                suffix,
+            )?,
             Some(Class::Suru),
             Some(left.len()),
             i,
@@ -740,6 +820,7 @@ pub enum Request {
     Undo,
     Repeat,
     ToggleTyping,
+    /// Legacy firmware request codes. The engine no longer emits these variants.
     ToggleRecording(u8),
     StopRecording,
     Replay(u8),
@@ -751,40 +832,21 @@ pub struct Translation {
     pub request: Request,
     pub dynamic_particle: bool,
 }
-fn control(s: &Stroke<'_>, raw: &str) -> Option<Request> {
+fn control(raw: &str) -> Option<Request> {
     match raw {
-        "-U" => return Some(Request::Undo),
-        "#-" | "#" => return Some(Request::Repeat),
-        "#-n" => return Some(Request::ToggleTyping),
-        _ => {}
+        "-U" => Some(Request::Undo),
+        "#-" | "#" => Some(Request::Repeat),
+        "#-*" | "#*" => Some(Request::ToggleTyping),
+        _ => None,
     }
-    let pure = s.left.consonant.is_empty()
-        && s.left.vowel.is_empty()
-        && s.right.consonant.is_empty()
-        && s.right.vowel.is_empty()
-        && s.right.particle.is_empty();
-    if s.hash && pure {
-        if let Some(i) = MACRO_KEYS.iter().position(|p| *p == s.left.particle) {
-            if s.star {
-                return Some(Request::ToggleRecording(i as u8));
-            }
-            if !s.hyphen {
-                return Some(Request::Replay(i as u8));
-            }
-        }
-        if s.left.particle.is_empty() && s.hyphen && s.star {
-            return Some(Request::StopRecording);
-        }
-    }
-    None
 }
 fn command(raw: &str) -> Option<(&'static str, Key, Key)> {
     use Key::*;
     Some(match raw {
-        "#-k" => ("", SelectAlternateSystem, ImeOff),
-        "#-t" => ("", ImeOn, None),
-        "#n-n" => ("", ShiftReturn, None),
-        "#-nk" => ("", CtrlReturn, None),
+        "#-k*" => ("", SelectAlternateSystem, ImeOff),
+        "#-t*" => ("", ImeOn, None),
+        "#n-n*" | "#nn*" => ("", ShiftReturn, None),
+        "#k-n*" | "#kn*" => ("", CtrlReturn, None),
         "-AU" => ("", Backspace, None),
         "-IU" => ("", Delete, None),
         "-A" => ("", Left, None),
@@ -836,11 +898,7 @@ fn command(raw: &str) -> Option<(&'static str, Key, Key)> {
 }
 
 pub(crate) fn reserved_stroke(raw: &str) -> bool {
-    Stroke::parse(raw)
-        .ok()
-        .and_then(|s| control(&s, raw))
-        .is_some()
-        || command(raw).is_some()
+    control(raw).is_some() || command(raw).is_some()
 }
 
 /// Translate a committed-state snapshot without changing it. Set
@@ -908,7 +966,7 @@ pub(crate) fn translate_observed(
         );
     }
     next.input_mode = InputMode::Both;
-    if let Some(request) = control(&s, raw) {
+    if let Some(request) = control(raw) {
         return Ok(Translation {
             output,
             next,
@@ -1048,13 +1106,22 @@ fn convert(
         && r.consonant.is_empty()
         && r.vowel.is_empty();
     if no_kana && !s.star {
-        let p = particle(l.particle, r.particle, context)?;
+        let p = thumb_output(l.particle, r.particle, s.hash)?;
         if !p.is_empty() {
             ime::mark(
                 trace,
                 0,
                 p.text.as_str().len(),
-                Kind::Particle,
+                if p.fixed_hiragana_bytes != 0 {
+                    Kind::FixedKana
+                } else if matches!(
+                    p.text.as_str(),
+                    "。" | "、" | "?" | "!" | "…" | "・" | "〜" | "ー"
+                ) {
+                    Kind::CommandLiteral
+                } else {
+                    Kind::Particle
+                },
                 p.context,
                 None,
             )?;
@@ -1096,12 +1163,7 @@ fn convert(
         && !(l.particle == "ntk" && r.particle == "n")
         && !r.particle.is_empty()
     {
-        let local = if lk.as_str() == "な" {
-            Context::AttributiveNa
-        } else {
-            Context::Unknown
-        };
-        let p = particle(l.particle, r.particle, local)?;
+        let p = attached_particle(l.particle, r.particle, s.hash)?;
         output.context = attached_context(l.particle, r.particle, &p, Context::Unknown);
         output.text = lk;
         ime::mark(
@@ -1112,12 +1174,14 @@ fn convert(
             Context::Unknown,
             None,
         )?;
-        append_attached(&mut output, &p)?;
+        append_attached(&mut output, &p, s.hash)?;
         ime::mark(
             trace,
             lk.as_str().len(),
             output.text.as_str().len(),
-            if p.operations().is_empty() {
+            if p.fixed_hiragana_bytes != 0 {
+                Kind::FixedKana
+            } else if p.operations().is_empty() {
                 Kind::Particle
             } else {
                 Kind::Copula
@@ -1153,18 +1217,22 @@ fn convert(
     Ok(output)
 }
 
-fn append_attached(out: &mut Output, p: &Output) -> Result<()> {
-    if p.count == 1 {
-        match p.operations[0].key {
-            Key::Space => out.push_text("である")?,
-            Key::Return => out.push_text("だ")?,
-            Key::Tab => out.push_text("だった")?,
-            _ => out.append(p)?,
+fn append_attached(out: &mut Output, p: &Output, with_comma: bool) -> Result<()> {
+    if let [op] = p.operations() {
+        let reading = match op.key {
+            Key::Space => "である",
+            Key::Return => "だ",
+            Key::Tab => "だった",
+            _ => return out.append(p),
+        };
+        out.push_text(reading)?;
+        if with_comma {
+            out.push_text("、")?;
         }
+        Ok(())
     } else {
-        out.append(p)?;
+        out.append(p)
     }
-    Ok(())
 }
 
 /// One-hand rules share the ordinary phonetic and conjugation tables.

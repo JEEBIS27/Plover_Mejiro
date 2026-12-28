@@ -1,7 +1,7 @@
 //! Desktop reverse lookup. Firmware builds do not enable the `reverse` feature.
 //! Candidate strokes are always checked with the forward translator, including
 //! runtime dictionary overlays and state carried across strokes.
-use crate::rules::fixed_ending;
+use crate::rules::{builtin_general_pair, fixed_ending};
 use crate::tables::{
     ABSTRACT_MAP, ABSTRACT_MAP_LEFT, ABSTRACT_MAP_RIGHT, CONSONANTS, DEMONSTRATIVES,
     EXCEPTION_KANA, FIXED_ENDINGS, MINOR_DIPHTHONGS, PARTICLE_KEY_LIST, VERB_MAP,
@@ -97,7 +97,8 @@ pub fn lookup(
 }
 
 fn is_hiragana(c: char) -> bool {
-    ('\u{3041}'..='\u{3096}').contains(&c) || matches!(c, 'ー' | '・' | '、' | '。' | '？')
+    ('\u{3041}'..='\u{3096}').contains(&c)
+        || matches!(c, 'ー' | '・' | '、' | '。' | '？' | '?' | '!' | '…' | '〜')
 }
 
 fn hand_parts() -> Vec<String> {
@@ -117,7 +118,35 @@ fn hand_parts() -> Vec<String> {
 
 fn seeds(target: &str, rules: &RuleStore) -> Vec<(String, Kind)> {
     let parts = hand_parts();
+    // Only generate shifted verb strokes whose distinct suffix could occur
+    // in this query, including the voiced forms after 読む, 泳ぐ, etc.
+    let shifted_endings: Vec<_> = crate::tables::HASH_AUXILIARIES
+        .iter()
+        .zip(crate::tables::AUXILIARIES)
+        .enumerate()
+        .filter_map(|(i, (&(form, tail), &normal))| {
+            if (form, tail) == normal {
+                return None;
+            }
+            let matches = target.contains(tail)
+                || (form == 6
+                    && crate::conjugation::voiced_suffix(tail).is_some_and(|(voiced, rest)| {
+                        target.contains(&std::format!("{voiced}{rest}"))
+                    }));
+            let width = PARTICLE_KEY_LIST.len();
+            matches.then(|| (PARTICLE_KEY_LIST[i / width], PARTICLE_KEY_LIST[i % width]))
+        })
+        .collect();
     let mut raw = BTreeSet::new();
+    let has_shifted_thumb = target.contains(['、', 'っ', '・', '…', '〜', 'ー']);
+    for left in PARTICLE_KEY_LIST {
+        for right in PARTICLE_KEY_LIST {
+            raw.insert(std::format!("{left}-{right}"));
+            if has_shifted_thumb {
+                raw.insert(std::format!("#{left}-{right}"));
+            }
+        }
+    }
     for l in &parts {
         if !l.is_empty() {
             raw.insert(std::format!("{l}-"));
@@ -185,6 +214,11 @@ fn seeds(target: &str, rules: &RuleStore) -> Vec<(String, Kind)> {
         }
         for (c, _) in CONSONANTS {
             for v in ["", "I", "IA", "IU"] {
+                for &(lp, rp) in &shifted_endings {
+                    let left = std::format!("{}{}{lp}", parsed.left.consonant, parsed.left.vowel);
+                    raw.insert(std::format!("#{left}-{c}{v}{rp}"));
+                    raw.insert(std::format!("#{left}-{c}{v}{rp}*"));
+                }
                 for lp in PARTICLE_KEY_LIST {
                     for rp in PARTICLE_KEY_LIST {
                         let left =
@@ -226,6 +260,10 @@ fn seeds(target: &str, rules: &RuleStore) -> Vec<(String, Kind)> {
         }
         raw.insert(key.to_string());
         if let Some((l, r)) = key.split_once('-') {
+            for &(lp, rp) in &shifted_endings {
+                raw.insert(std::format!("#{l}{lp}-{r}{rp}"));
+                raw.insert(std::format!("#{l}{lp}-{r}{rp}*"));
+            }
             for lp in PARTICLE_KEY_LIST {
                 for rp in PARTICLE_KEY_LIST {
                     if r.is_empty() {
@@ -250,6 +288,10 @@ fn seeds(target: &str, rules: &RuleStore) -> Vec<(String, Kind)> {
             raw.insert(std::format!("{left}-TN{thumb}"));
             raw.insert(std::format!("{left}-SN{thumb}"));
         }
+    }
+    for thumb in PARTICLE_KEY_LIST {
+        raw.insert(std::format!("K-TN{thumb}"));
+        raw.insert(std::format!("Kn-TN{thumb}"));
     }
     let demonstrative_left_keys: Vec<_> = DEMONSTRATIVES
         .iter()
@@ -318,9 +360,9 @@ fn seeds(target: &str, rules: &RuleStore) -> Vec<(String, Kind)> {
             Some((key.clone(), classify(&key, rules)))
         })
         .collect();
-    // The hash key repeats ordinary kana in one stroke. Add it only when the
-    // repeated text occurs in the query, so it cannot crowd unrelated output.
-    let mut repeated = Vec::new();
+    // Probe shifted abbreviations and repeated kana only when their expected
+    // output occurs in the query.
+    let mut shifted = Vec::new();
     for (key, kind) in &candidates {
         if key.starts_with('#') {
             continue;
@@ -329,20 +371,25 @@ fn seeds(target: &str, rules: &RuleStore) -> Vec<(String, Kind)> {
             continue;
         };
         let body = t.output.text.as_str();
-        if body.is_empty() || !target.contains(&std::format!("{body}{body}")) {
+        if body.is_empty()
+            || !(target.contains(&std::format!("{body}{body}"))
+                || target.contains(&std::format!("{body}、")))
+        {
             continue;
         }
-        let doubled = std::format!("#{key}");
-        if let Ok(t) = translate_with_rules(&doubled, State::default(), false, rules)
+        let chord = std::format!("#{key}");
+        if let Ok(t) = translate_with_rules(&chord, State::default(), false, rules)
             && t.request == Request::Output
             && t.output.operations().is_empty()
+            && !t.output.is_empty()
             && target.contains(t.output.text.as_str())
         {
-            repeated.push((doubled, *kind));
+            shifted.push((chord, *kind));
         }
     }
-    candidates.extend(repeated);
+    candidates.extend(shifted);
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    candidates.dedup_by(|a, b| a.0 == b.0);
     candidates
 }
 
@@ -365,6 +412,15 @@ fn classify(raw: &str, rules: &RuleStore) -> Kind {
     {
         return Kind::General;
     }
+    if s.hash
+        && let Ok(analysis) = crate::ime::analyze(raw, State::default(), false, rules)
+        && analysis
+            .segments()
+            .iter()
+            .any(|segment| segment.verb.is_some())
+    {
+        return Kind::Verb;
+    }
     if l.consonant.is_empty() && l.vowel.is_empty() && r.consonant.is_empty() && r.vowel.is_empty()
     {
         return Kind::Particle;
@@ -381,18 +437,19 @@ fn classify(raw: &str, rules: &RuleStore) -> Kind {
                 || !s.star && demonstrative_direct(l.consonant, l.vowel, &rk).is_some()
         });
     let lk = std::format!("{}{}", l.consonant, l.vowel);
-    let left_general = rules
-        .find(RuleKind::GeneralLeft, &lk)
-        .map(|e| !e.hidden)
-        .unwrap_or_else(|| {
-            ABSTRACT_MAP_LEFT.iter().any(|(k, _)| *k == lk)
-                || demonstrative_left(l.consonant, l.vowel).is_some()
-        });
-    let right_general = rules
-        .find(RuleKind::GeneralRight, &rk)
+    let left_rule = rules.find(RuleKind::GeneralLeft, &lk);
+    let right_rule = rules.find(RuleKind::GeneralRight, &rk);
+    let left_general = left_rule.map(|e| !e.hidden).unwrap_or_else(|| {
+        ABSTRACT_MAP_LEFT.iter().any(|(k, _)| *k == lk)
+            || demonstrative_left(l.consonant, l.vowel).is_some()
+    });
+    let right_general = right_rule
         .map(|e| !e.hidden)
         .unwrap_or_else(|| ABSTRACT_MAP_RIGHT.iter().any(|(k, _)| *k == rk));
-    if direct || s.star && left_general && right_general {
+    let pair = left_general
+        && right_general
+        && (left_rule.is_some() || right_rule.is_some() || builtin_general_pair(&lk, &rk));
+    if direct || s.star && pair {
         return Kind::General;
     }
     if r.consonant == "TN" && r.vowel.is_empty()
@@ -702,6 +759,18 @@ fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shifted_thumb_input_has_reverse_routes() {
+        let rules = RuleStore::new();
+        for (reading, stroke) in [("っ!", "#n-ntk/n-nk"), ("はなしよりも、", "#TKnk-Stk")] {
+            let results = lookup(reading, &[], &rules).unwrap();
+            assert!(
+                results.all.iter().any(|c| c.strokes == stroke),
+                "{reading}: {:?}",
+                results.all
+            );
+        }
+    }
     #[test]
     fn itte_has_verb_and_basic_candidates() {
         let result = lookup("いって", &[], &RuleStore::new()).unwrap();

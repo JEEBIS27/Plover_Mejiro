@@ -2,7 +2,7 @@
 //! Rust firmware should prefer the safe native API.
 use super::*;
 
-/// Import already-emitted host events into all active recorders, without IO.
+/// Validate legacy HID input without retaining it.
 /// # Safety
 ///
 /// `session` must be exclusively owned, and `events` must reference `count`
@@ -30,47 +30,19 @@ pub unsafe extern "C" fn mejiro_core_session_record_external(
         Err(_) => -1,
     }
 }
-/// Return the most recent replay's anchored events. A null output with capacity
-/// zero queries the count. No copy occurs on insufficient capacity.
-/// # Safety
-///
-/// `session` must be initialized, and `output` must have `capacity` writable
-/// elements.
+/// Legacy firmware query. There are no replay events to copy.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn mejiro_core_session_replayed_external(
+pub extern "C" fn mejiro_core_session_replayed_external(
     session: *const u8,
-    output: *mut RecordedEvent,
-    capacity: usize,
+    _output: *mut RecordedEvent,
+    _capacity: usize,
 ) -> i32 {
-    if session.is_null() {
-        return -1;
-    }
-    let events = unsafe { &*session.cast::<FirmwareSession>() }.replayed_external();
-    if output.is_null() && capacity == 0 {
-        return events.len() as i32;
-    }
-    if capacity < events.len() {
-        return -2;
-    }
-    if !events.is_empty() {
-        if output.is_null() {
-            return -1;
-        }
-        unsafe { core::ptr::copy_nonoverlapping(events.as_ptr(), output, events.len()) };
-    }
-    events.len() as i32
+    if session.is_null() { -1 } else { 0 }
 }
-/// Abort and erase only macros which are currently recording after host failure.
-/// # Safety
-///
-/// `session` must be initialized and exclusively owned.
+/// Legacy firmware hook. No recording state is retained.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn mejiro_core_session_abort_recordings(session: *mut u8) -> i32 {
-    if session.is_null() {
-        return -1;
-    }
-    unsafe { &mut *session.cast::<FirmwareSession>() }.abort_recordings();
-    0
+pub extern "C" fn mejiro_core_session_abort_recordings(session: *mut u8) -> i32 {
+    if session.is_null() { -1 } else { 0 }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -147,8 +119,7 @@ pub struct CTranslation {
     pub operations: [COperation; MAX_OPERATIONS],
     pub operation_count: u8,
     pub output_context: u8,
-    /// 0 output, 1 undo, 2 repeat, 3 toggle typing, 4 toggle recording,
-    /// 5 stop recording, 6 replay macro. Macro key index is in `argument`.
+    /// 0 output, 1 undo, 2 repeat, 3 toggle typing. Codes 4–6 are reserved.
     pub request: u8,
     pub argument: u8,
     pub dynamic_particle: u8,
@@ -247,7 +218,7 @@ pub extern "C" fn mejiro_core_session_align() -> usize {
 }
 
 /// Initialize suitably aligned storage without allocating. Returns 0 or -1.
-/// Re-initialization resets the complete session, including macros and mode.
+/// Re-initialization resets the complete session, including the typing mode.
 ///
 /// # Safety
 /// Storage must be writable for `capacity` bytes and exclusively owned for the

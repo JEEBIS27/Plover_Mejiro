@@ -1,4 +1,6 @@
-//! Host-neutral HID output events, anchored between rendered text/key actions.
+//! Compatibility with firmware built against the original recording interface.
+//! No session stores keyboard input or produces replay events.
+use crate::{Error, MACRO_KEYS, Output, Result, Session};
 
 pub const EXTERNAL_CAPACITY: usize = 128;
 
@@ -40,46 +42,26 @@ pub struct RecordedEvent {
     pub event: HidEvent,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct ExternalLog {
-    events: [RecordedEvent; EXTERNAL_CAPACITY],
-    len: usize,
-}
-impl ExternalLog {
-    pub const fn new() -> Self {
-        Self {
-            events: [RecordedEvent {
-                byte_offset: 0,
-                operation_index: 0,
-                reserved: 0,
-                event: HidEvent {
-                    usage: 0,
-                    page: 7,
-                    mods: 0,
-                    kind: 0,
-                    reserved: 0,
-                },
-            }; EXTERNAL_CAPACITY],
-            len: 0,
+impl<const H: usize> Session<H> {
+    pub fn recording(&self, index: usize) -> Option<bool> {
+        MACRO_KEYS.get(index).map(|_| false)
+    }
+    pub fn recorded(&self, index: usize) -> Option<&Output> {
+        static EMPTY: Output = Output::new();
+        MACRO_KEYS.get(index).map(|_| &EMPTY)
+    }
+    pub fn recorded_external(&self, index: usize) -> Option<&[RecordedEvent]> {
+        MACRO_KEYS.get(index).map(|_| &[][..])
+    }
+    pub fn replayed_external(&self) -> &[RecordedEvent] {
+        &[]
+    }
+    /// Validate host events as before, without retaining them.
+    pub fn record_external(&mut self, events: &[HidEvent]) -> Result<()> {
+        if events.iter().any(|e| !e.valid()) {
+            return Err(Error::InvalidState);
         }
+        Ok(())
     }
-    pub fn as_slice(&self) -> &[RecordedEvent] {
-        &self.events[..self.len]
-    }
-    pub fn fits(&self, count: usize) -> bool {
-        count <= EXTERNAL_CAPACITY - self.len
-    }
-    pub fn push(&mut self, event: RecordedEvent) {
-        self.events[self.len] = event;
-        self.len += 1;
-    }
-    pub fn append(&mut self, events: &[RecordedEvent], bytes: usize, operations: usize) {
-        for event in events {
-            self.push(RecordedEvent {
-                byte_offset: event.byte_offset + bytes as u16,
-                operation_index: event.operation_index + operations as u8,
-                ..*event
-            });
-        }
-    }
+    pub fn abort_recordings(&mut self) {}
 }

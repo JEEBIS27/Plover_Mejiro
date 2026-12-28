@@ -3,6 +3,7 @@ use super::*;
 /// never transliterated. The state is returned only after successful conversion.
 pub fn render(output: &mut Output, state: &mut State) -> Result<()> {
     if state.mode == Mode::Kana {
+        output.fixed_hiragana_bytes = 0;
         return Ok(());
     }
     let old = *output;
@@ -20,25 +21,31 @@ pub fn render(output: &mut Output, state: &mut State) -> Result<()> {
         // A real key operation terminates the text run. The reference emits
         // a pending small-tsu before that operation, rather than carrying it
         // across Return/Space/Tab into unrelated text.
-        if pending {
-            new.push_text(if state.mode == Mode::Romaji {
-                "ltsu"
-            } else {
-                "Z"
-            })?;
-            pending = false;
-        }
+        flush_sokuon(state.mode, &mut pending, &mut new)?;
         new.push_key(op.key)?;
         from = op.byte_offset;
     }
-    render_text(
-        &old.text.as_str()[from..],
-        state.mode,
-        &mut pending,
-        &mut new,
-    )?;
+    let text = old.text.as_str();
+    let fixed_start = text
+        .len()
+        .checked_sub(usize::from(old.fixed_hiragana_bytes))
+        .filter(|&start| from <= start && text.is_char_boundary(start))
+        .ok_or(Error::InvalidState)?;
+    let (reading, fixed) = text[from..].split_at(fixed_start - from);
+    render_text(reading, state.mode, &mut pending, &mut new)?;
+    if !fixed.is_empty() {
+        flush_sokuon(state.mode, &mut pending, &mut new)?;
+        new.push_text(fixed)?;
+    }
     *output = new;
     state.pending_sokuon = pending;
+    Ok(())
+}
+fn flush_sokuon(mode: Mode, pending: &mut bool, output: &mut Output) -> Result<()> {
+    if *pending {
+        output.push_text(if mode == Mode::Romaji { "ltsu" } else { "Z" })?;
+        *pending = false;
+    }
     Ok(())
 }
 fn render_text(text: &str, mode: Mode, pending: &mut bool, out: &mut Output) -> Result<()> {

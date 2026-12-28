@@ -98,6 +98,51 @@ impl VerbClass {
 pub enum AdjectiveEnding {
     Plain,
     Continuative,
+    Past,
+    Negative,
+    NegativePast,
+    NegativeContinuative,
+    Te,
+    Conditional,
+    Tara,
+}
+
+impl AdjectiveEnding {
+    pub(crate) fn from_thumb(thumb: &str) -> Option<Self> {
+        Some(match thumb {
+            "t" => Self::Past,
+            "n" => Self::Negative,
+            "nt" => Self::NegativePast,
+            "nk" => Self::NegativeContinuative,
+            "ntk" => Self::Te,
+            "k" => Self::Conditional,
+            "tk" => Self::Tara,
+            _ => return None,
+        })
+    }
+
+    pub(crate) const fn suffix(self) -> &'static str {
+        match self {
+            Self::Plain => "い",
+            Self::Continuative => "く",
+            Self::Past => "かった",
+            Self::Negative => "くない",
+            Self::NegativePast => "くなかった",
+            Self::NegativeContinuative => "くなく",
+            Self::Te => "くて",
+            Self::Conditional => "ければ",
+            Self::Tara => "かったら",
+        }
+    }
+
+    pub(crate) const fn context(self) -> Context {
+        match self {
+            Self::Plain | Self::Past | Self::Negative | Self::NegativePast => {
+                Context::Nominalizable
+            }
+            _ => Context::Incomplete,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +180,12 @@ pub struct Analysis {
     len: usize,
 }
 impl Analysis {
+    /// This layout has no dedicated treatment strokes. Callers may query
+    /// the dictionary explicitly with `HonorificLookup::new`.
+    pub fn honorific_lookup(&self) -> Option<&crate::conjugation::HonorificLookup> {
+        None
+    }
+
     pub fn segments(&self) -> &[Segment] {
         &self.segments[..self.len]
     }
@@ -222,6 +273,48 @@ pub(crate) fn capture(trace: &mut Option<&mut Trace>, text: &Text) {
         t.capture(text);
     }
 }
+/// Whether the stroke spells the particle と and a form of する without
+/// the registered stem of 賭する (TAU-SU*).
+pub fn is_phonetic_to_suru(raw: &str) -> bool {
+    crate::Stroke::parse(raw).is_ok_and(|stroke| {
+        stroke.star && stroke.hyphen && stroke.kana_key().is_ok_and(|key| key.as_str() == "TAU-")
+    })
+}
+
+/// A predicate whose own particle or demonstrative determines the connection
+/// to the previous clause. The previous verb keeps the form the user entered.
+pub(crate) fn is_independent_predicate(raw: &str, class: VerbClass, lemma: &str) -> bool {
+    use VerbClass::*;
+    if (class, lemma) == (Suru, "とする") {
+        // The registered 賭する shares the reading but is a lexical verb.
+        return is_phonetic_to_suru(raw);
+    }
+    matches!(
+        (class, lemma),
+        (
+            Suru,
+            "きがする"
+                | "きにする"
+                | "ことにする"
+                | "ようにする"
+                | "にする"
+                | "にたいする"
+                | "にかんする"
+                | "こうする"
+                | "そうする"
+                | "どうする"
+        ) | (
+            GodanR,
+            "きになる" | "きにいる" | "ことになる" | "ようになる" | "にあたる" | "にかかわる"
+        ) | (IchidanUpper, "ことができる")
+            | (
+                IchidanLower,
+                "きをつける" | "とされる" | "といえる" | "とかんがえる"
+            )
+            | (GodanW, "とおもう" | "まにあう")
+    )
+}
+
 /// Same rules/state transition as `translate_with_rules`, plus information
 /// emitted by the successful rule branches. Does not mutate a Session.
 pub fn analyze(
