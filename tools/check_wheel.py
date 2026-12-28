@@ -1,5 +1,6 @@
 """Check the bundled native engine after installing a wheel outside the checkout."""
 import os
+import platform
 from pathlib import Path
 import subprocess
 import sys
@@ -17,6 +18,12 @@ def main():
                "libmejiro_native.so")
     with zipfile.ZipFile(wheel) as archive:
         assert f"Mejiro/_native/{library}" in archive.namelist(), "Native library missing"
+        if sys.platform == "darwin":
+            cpu = platform.machine()
+            assert wheel.name.endswith(f"_{cpu}.whl")
+            header = archive.read(f"Mejiro/_native/{library}")[:8]
+            assert header[:4] == bytes.fromhex("cffaedfe")
+            assert int.from_bytes(header[4:], "little") == {"arm64": 0x100000c, "x86_64": 0x1000007}[cpu]
     with tempfile.TemporaryDirectory() as directory:
         installed = Path(directory) / "installed"
         env = os.environ.copy()

@@ -22,7 +22,7 @@ base = Formatter()
 base.set_output(SimpleNamespace(send_string=output.append))
 formatter = NativeFormatter(base)
 history = []
-for stroke, expected in [('KA-', 'ka'), ('#-n', ''), ('KA-', 'か')]:
+for stroke, expected in [('KA-', 'ka'), ('#-*', ''), ('KA-', 'か')]:
     output.clear()
     translation = Translation([], lookup((stroke,)))
     formatter.format([], [translation], history)

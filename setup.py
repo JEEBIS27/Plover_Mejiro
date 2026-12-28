@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build a platform wheel containing the Rust engine; no Rust needed at runtime."""
 import os
+import platform as host_platform
 from pathlib import Path
 import shutil
 import subprocess
@@ -45,6 +46,11 @@ class BuildNative(build_py):
 class NativeWheel(bdist_wheel):
     def get_tag(self):
         _, _, platform = super().get_tag()
+        if sys.platform == "darwin":
+            # Cargo targets a single CPU even under a universal2 Python.
+            platform = platform.removesuffix("_universal2")
+            if not platform.endswith(("_x86_64", "_arm64")):
+                platform += "_" + host_platform.machine()
         return "py3", "none", platform
 
 
