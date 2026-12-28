@@ -215,7 +215,7 @@ tab a s d f g h j k l ; '
 
 | ストローク | 出力・操作 |
 | --- | --- |
-| `#-*` / `#n-` / `#n-n` | F6 / F7 / F8 |
+| `#-n` / `#n-` / `#n-n` | F6 / F7 / F8 |
 | `#-nt` / `#-nk` | … / ・ |
 | `#n-nt` / `#n-nk` | 〜 / ー |
 | `#n-ntk` | っ |
@@ -547,7 +547,18 @@ typing_mode = 0  # 0: ローマ字入力, 1: JISかな入力
 
 ### メジロ式をインストールする(Installing Mejiro)
 
-Windows 64bit用のビルド済みwheelにはRustエンジンのDLLが含まれています。RustやVisual Studio Build Toolsの導入は不要です。
+[Releases](https://github.com/JEEBIS27/Plover_Mejiro/releases) で、Ploverの実行環境と一致するwheelを選びます。各wheelにはネイティブエンジンが含まれます。
+
+| Ploverの環境 | ファイル名の末尾 |
+| --- | --- |
+| Windows x64 | `win_amd64.whl` |
+| Linux x86_64 | `linux_x86_64.whl` |
+| macOS Apple Silicon | `arm64.whl` |
+| macOS Intel | `x86_64.whl`（macosx） |
+
+Linux・macOSではPloverのコマンドラインから `-s plover_plugins install --upgrade /path/to/file.whl` を実行し、Ploverを再起動します。
+
+#### Windows x64
 
 1. [Releases](https://github.com/JEEBIS27/Plover_Mejiro/releases)のAssetsから、末尾が `-py3-none-win_amd64.whl` のファイルをダウンロードします。
 2. Ploverを終了し、Ploverのインストール先フォルダーでPowerShellを開きます。ショートカットの「ファイルの場所を開く」から探せます。

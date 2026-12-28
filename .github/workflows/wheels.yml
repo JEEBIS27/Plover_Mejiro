@@ -1,8 +1,6 @@
 name: Platform wheels
 
 on:
-  push:
-    branches: ['release/engine-031']
   workflow_dispatch:
   pull_request:
     paths:

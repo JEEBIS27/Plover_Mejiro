@@ -21,8 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 class ImeTests(unittest.TestCase):
     def test_dictionary_emits_ordered_semantic_commands(self):
         registry.register_plugin("meta", "command", meta_command)
-        commands = {raw: "{^" + engine().preview(raw).body + "^}" for raw in ("#-t", "#-k")}
-        for stroke, mode in (("#-t", "on"), ("#-k", "off")):
+        commands = {raw: "{^" + engine().preview(raw).body + "^}" for raw in ("#-t*", "#-k*")}
+        for stroke, mode in (("#-t*", "on"), ("#-k*", "off")):
             with self.subTest(stroke=stroke):
                 prefix = "{PLOVER:MEJIRO_ALTERNATE:Phonetix}" if mode == "off" else ""
                 self.assertIn("{PLOVER:MEJIRO_IME:" + mode + "}", commands[stroke])
@@ -53,7 +53,7 @@ class ImeTests(unittest.TestCase):
 
     def test_optional_system_selection_then_ime_off(self):
         # Exercise actual formatting and both command handlers in execution order.
-        commands = {raw: "{^" + engine().preview(raw).body + "^}" for raw in ("#-t", "#-k")}
+        commands = {raw: "{^" + engine().preview(raw).body + "^}" for raw in ("#-t*", "#-k*")}
         registry.register_plugin("meta", "attach", meta_attach)
         for available, fails, current in ((False, False, "Mejiro"),
                                            (True, False, "Mejiro"),
@@ -96,7 +96,7 @@ class ImeTests(unittest.TestCase):
                 with patch("Mejiro.ime.registry.get_plugin", side_effect=dispatch), \
                      patch("Mejiro.ime.sys.platform", "linux"), \
                      patch("Mejiro.ime.log.error") as error:
-                    formatter.format([], [Translation([], commands["#-k"])], [])
+                    formatter.format([], [Translation([], commands["#-k*"])], [])
                     self.assertEqual(error.call_count, int(fails))
                 expected = [("switch", "Phonetix")] if available and current != "Phonetix" else []
                 self.assertEqual(events, expected + [("key", "Hangul_Hanja")])
