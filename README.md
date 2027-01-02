@@ -1,4 +1,4 @@
-# メジロ式速記(Mejiro)v2.10.0
+# メジロ式速記(Mejiro)v2.10.1
 
 メジロ式速記は、オープンソースの日本語速記システムです。
 
@@ -11,9 +11,11 @@
 
 ---
 
-## 2.10.0 への更新
+## 2.10.1 への更新
 
-Engine 0.3.1 では助詞と活用の配置が変わり、録音マクロは廃止されました。出力モードは `#-*`、IME ON は `#-t*`、別システム切り替えと IME OFF は `#-k*`、Ctrl＋Enter は `#k-n*`、Shift＋Enter は `#n-n*` です。[新しい配列表](https://github.com/JEEBIS27/Mejiro_Engine/blob/v0.3.1/docs/specification.md)
+同梱の Mejiro_Engine を 0.3.2 に更新しました。連用形を明示した `TKIntk-K/TUntk-KN/TNIA-*` は「ひきつぎできる」になります。`TKI-K/TU-KN/TNIA-*` では従来どおり「ひきついでできる」と入力できます。ローマ字入力で英字の `N` と `Q` が置き換わる問題と、モード切り替えで保留中の「っ」が消える問題も修正しました。
+
+2.10.0 から助詞と活用の配置が変わり、録音マクロは廃止されました。出力モードは `#-*`、IME ON は `#-t*`、別システム切り替えと IME OFF は `#-k*`、Ctrl＋Enter は `#k-n*`、Shift＋Enter は `#n-n*` です。[新しい配列表](https://github.com/JEEBIS27/Mejiro_Engine/blob/v0.3.2/docs/specification.md)
 
 ## 目次(Outline)
 - [レイアウト(Layout)](#レイアウトlayout)
@@ -325,7 +327,7 @@ USERS_MAP = { # ユーザー略語の定義
 
 `TNIAU-*` → 「どうする」
 
-動詞の活用は左右の親指で指定します。`#` の有無で活用は変わりません。[活用表と入力例](https://github.com/JEEBIS27/Mejiro_Engine/blob/v0.3.1/docs/specification.md#動詞の定義)を参照してください。
+動詞の活用は左右の親指で指定します。`#` の有無で活用は変わりません。[活用表と入力例](https://github.com/JEEBIS27/Mejiro_Engine/blob/v0.3.2/docs/specification.md#動詞の定義)を参照してください。
 
 #### 助動詞略語(Auxiliary Verb Abbreviations)
 助動詞略語は、一部の助動詞を入力するために使います。
@@ -507,7 +509,7 @@ Linuxでは使用するIMEがこれらをON／OFFとして扱う設定が必要�
 更新後はMejiroパッケージを再インストールしてPloverを再起動してください。
 
 初期状態はローマ字入力のタイピングモードです。IMEをONにして使うことで、Linux・macOSでも未確定文字として変換できます。
-Ploverの履歴はかなで保持し、送信時だけローマ字へ変換します。たとえば「では」は `deha` と送信しますが、undoではかな2文字分を削除します。末尾の促音は保留し、次の出力履歴の先頭に含めます。IMEで漢字への変換・確定や外部の編集を行った後の文字数は取得できないため、このundoは未確定のかな入力を前提とします。
+Ploverの履歴はかなで保持し、送信時だけローマ字へ変換します。たとえば「では」は `deha` と送信しますが、undoではかな2文字分を削除します。末尾の促音は保留し、次の出力履歴の先頭に含めます。単独の `#` で直前の出力を繰り返すときは、先に保留中の「っ」を送ります。出力モードや片手モードを切り替えるときは、切り替え前の方式で保留中の「っ」を送ります。直後の undo はこの「っ」だけを取り消し、切り替えたモードは維持します。IMEで漢字への変換・確定や外部の編集を行った後の文字数は取得できないため、このundoは未確定のかな入力を前提とします。
 タイピングモードでは、ローマ字入力あるいはJISかな入力で出力できます。
 出力形式の設定は、Mejiro/engine.pyの``typing_mode``変数で行います。
 ```
@@ -565,7 +567,7 @@ Linux・macOSではPloverのコマンドラインから `-s plover_plugins insta
 3. 次のコマンドでインストールします。wheelのパスは実際にダウンロードしたファイルの絶対パスに置き換えてください。
 
 ```powershell
-.\plover_console.exe -s plover_plugins install --upgrade "C:\Users\ユーザー名\Downloads\mejiro-2.10.0-py3-none-win_amd64.whl"
+.\plover_console.exe -s plover_plugins install --upgrade "C:\Users\ユーザー名\Downloads\mejiro-2.10.1-py3-none-win_amd64.whl"
 ```
 
 4. `Successfully installed` と表示されたら、Ploverを起動します。更新時も新しいwheelで同じ手順を行います。

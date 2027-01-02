@@ -21,11 +21,26 @@ class ImeOutput:
     def __init__(self, output):
         self.output = output
         self.mode = 0
+        self.separate_sokuon = False
+
+    def select(self, translation):
+        self.mode = getattr(translation, "_mejiro_mode", 0)
+        self.separate_sokuon = getattr(translation, "_mejiro_separate_sokuon", False)
 
     def send_string(self, text):
         if not self.mode:
             self.output.send_string(text)
             return
+        # Plover merges attached text before sending it. A repeat boundary
+        # must survive this merge so Rust renders the two runs separately.
+        if self.separate_sokuon and text.startswith("っ"):
+            self.separate_sokuon = False
+            self.send_typing_string(text[:1])
+            text = text[1:]
+        if text:
+            self.send_typing_string(text)
+
+    def send_typing_string(self, text):
         state = native.State()
         state.mode = self.mode
         rendered = native.engine().override(text, state)
@@ -148,12 +163,14 @@ class NativeFormatter:
             typed = native.engine().override(body, typing_state)
         elif result.request:
             raise RuntimeError(f"Unexpected Mejiro control in formatter: {result.request}")
-        if selected_mode and result.request != 3:
+        if selected_mode:
             # Use the shared renderer's pending flag (including its explicit
             # STN flush), but associate the delayed kana with the next visible
             # output. Undo then deletes only kana that actually reached the IME
             # and restores the preceding snapshot's pending small-tsu.
-            has_body = bool(body)
+            # A mode selector can flush the previous small-tsu even when
+            # its independent kana preview contains no text of its own.
+            has_body = bool(body or typed.body)
             if typed.state.pending_sokuon and body.endswith("っ"):
                 body = body[:-1]
             if typing_state.pending_sokuon and has_body:
@@ -176,8 +193,10 @@ class NativeFormatter:
                 translation._mejiro_record_on_send = True
             else:
                 recording.record_output(recorded)
-        translation._mejiro_control_only = result.request in (3, 4, 5) or raw.replace("-", "") in (
-            "#STKNYIAUntk", "STKNYIAUntk*", "#STKNYIAUntkSTKNYIAUntk*",
+        translation._mejiro_control_only = not body and (
+            result.request in (3, 4, 5) or raw.replace("-", "") in (
+                "#STKNYIAUntk", "STKNYIAUntk*", "#STKNYIAUntkSTKNYIAUntk*",
+            )
         )
         translation._mejiro_committed = True
         translation._mejiro_mode = selected_mode
@@ -200,13 +219,13 @@ class NativeFormatter:
         pending_undo = undo
         for translation in do:
             state = self.resolve(translation, state, previous=history[-1] if history else None)
-            self.output.mode = getattr(translation, "_mejiro_mode", 0)
+            self.output.select(translation)
             self.formatter.format(pending_undo, [translation], history)
             pending_undo = []
             history.append(translation)
         if pending_undo:
             # Deleted text is already counted in logical kana units.
-            self.output.mode = getattr(history[-1], "_mejiro_mode", 0) if history else 0
+            self.output.select(history[-1] if history else None)
             self.formatter.format(pending_undo, [], history)
 
 
@@ -222,7 +241,7 @@ class NativeFormatter:
             if getattr(translation, "_mejiro_record_on_send", False):
                 recording.record_output(getattr(translation, "_mejiro_record_body", translation._mejiro_body))
                 translation._mejiro_record_on_send = False
-            self.output.mode = getattr(translation, "_mejiro_mode", 0)
+            self.output.select(translation)
             self.formatter.format(undo, [translation], history)
             undo.clear()
             history.append(translation)
@@ -264,7 +283,7 @@ class NativeFormatter:
             send(translation)
             previous = translation
         if undo:
-            self.output.mode = getattr(history[-1], "_mejiro_mode", 0) if history else 0
+            self.output.select(history[-1] if history else None)
             self.formatter.format(undo, [], history)
 
 
@@ -315,13 +334,18 @@ def repeat_last_output(translator, stroke, argument):
         if hasattr(previous, "_mejiro_postfix_literal"):
             english = "{^" + previous._mejiro_body + "^}"
         repeated = Translation([stroke], english)
-        state = getattr(previous, "_mejiro_state", None)
-        if state is not None:
-            repeated._mejiro_state = state.clone()
-            # The left # key returns one-hand input to ordinary input.
-            repeated._mejiro_state.vowel &= 0x0f
+        saved_state = getattr(previous, "_mejiro_state", None)
+        if saved_state is not None:
+            repeated._mejiro_state = preview.state.clone()
+            repeated._mejiro_state.context = saved_state.context
+            repeated._mejiro_state.pending_sokuon = 0
             repeated._mejiro_body = previous._mejiro_body
             repeated._mejiro_mode = previous._mejiro_mode
+            repeated._mejiro_separate_sokuon = getattr(previous, "_mejiro_separate_sokuon", False)
+            if state.pending_sokuon:
+                repeated._mejiro_body = "っ" + repeated._mejiro_body
+                repeated.english = "{^" + repeated._mejiro_body + "^}"
+                repeated._mejiro_separate_sokuon = True
             if native.stroke_delay_preference():
                 repeated._mejiro_record_on_send = True
             else:
@@ -344,6 +368,9 @@ def mejiro_undo(translator, stroke, argument):
             remaining = getattr(previous, "_mejiro_state", None)
             if remaining is not None:
                 remaining.vowel = (remaining.vowel & 0x0f) | (preview.state.vowel & 0xf0)
+                if remaining.mode != state.mode:
+                    remaining.mode = state.mode
+                    remaining.pending_sokuon = 0
                 return
         # An invisible state anchor survives even when no text history remains.
         # Plover's flush(extra_translations) emits keys but does not save state.

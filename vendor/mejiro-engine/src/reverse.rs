@@ -7,7 +7,7 @@ use crate::tables::{
     EXCEPTION_KANA, FIXED_ENDINGS, MINOR_DIPHTHONGS, PARTICLE_KEY_LIST, VERB_MAP,
     demonstrative_direct, demonstrative_left,
 };
-use crate::{Request, RuleKind, RuleStore, State, Stroke, translate_with_rules};
+use crate::{Request, RuleKind, RuleStore, State, Stroke, postfix, translate_with_rules};
 use std::collections::BTreeSet;
 use std::string::{String, ToString};
 use std::vec::Vec;
@@ -65,8 +65,8 @@ const MAX_CHARS: usize = 32;
 const MAX_VISITS: usize = 500_000;
 
 /// Return at most ten candidates for each route. `grammar` is optional and
-/// influences order only; mismatches are retained. An unrepresentable basic
-/// route means neither route has a bounded search and both lists are empty.
+/// influences order only; mismatches are retained. When no basic route can
+/// spell the query, return the shortest routes using the full dictionary.
 pub fn lookup(
     text: &str,
     grammar: &[GrammarSpan],
@@ -79,20 +79,17 @@ pub fn lookup(
         return Ok(ReverseResult::default());
     }
     let seeds = seeds(text, rules);
-    let (mut basic, basic_truncated) = search(text, grammar, rules, &seeds, true, MAX_CHARS);
-    let Some(bound) = basic.iter().map(|c| c.stroke_count).min() else {
-        return if basic_truncated {
-            Err(ReverseError::SearchLimit)
-        } else {
-            Ok(ReverseResult::default())
-        };
-    };
+    let (basic, basic_truncated) = search(text, grammar, rules, &seeds, true, None);
+    let bound = basic.first().map(|c| c.stroke_count);
     let (all, all_truncated) = search(text, grammar, rules, &seeds, false, bound);
-    basic.truncate(MAX_RESULTS);
+    let truncated = basic_truncated || all_truncated;
+    if truncated && all.is_empty() && basic.is_empty() {
+        return Err(ReverseError::SearchLimit);
+    }
     Ok(ReverseResult {
         all,
         basic_and_particle: basic,
-        truncated: basic_truncated || all_truncated,
+        truncated,
     })
 }
 
@@ -388,6 +385,9 @@ fn seeds(target: &str, rules: &RuleStore) -> Vec<(String, Kind)> {
         }
     }
     candidates.extend(shifted);
+    // A command's underlying kana can still be useful when probing larger
+    // chords, but the command itself is not an input route.
+    candidates.retain(|(key, _)| crate::rules::is_text_stroke(key));
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
     candidates.dedup_by(|a, b| a.0 == b.0);
     candidates
@@ -590,7 +590,7 @@ fn search(
     rules: &RuleStore,
     seeds: &[(String, Kind)],
     basic_only: bool,
-    max_depth: usize,
+    bound: Option<usize>,
 ) -> (Vec<Candidate>, bool) {
     let mut found = Vec::new();
     let mut truncated = false;
@@ -601,6 +601,7 @@ fn search(
         text: &str,
         offset: usize,
         state: State,
+        pending: Option<&postfix::Pending>,
         depth: usize,
         max_depth: usize,
         seeds: &[(String, Kind)],
@@ -635,7 +636,7 @@ fn search(
             if *visits >= MAX_VISITS {
                 break;
             }
-            let Ok(t) = translate_with_rules(raw, state, false, rules) else {
+            let Ok(t) = translate_with_rules(raw, state, true, rules) else {
                 continue;
             };
             let body = t.output.text.as_str();
@@ -643,6 +644,16 @@ fn search(
                 || !t.output.operations().is_empty()
                 || body.is_empty()
                 || !text[offset..].starts_with(body)
+            {
+                continue;
+            }
+            // Keep each segment valid in both session modes. A postfix edit
+            // may update the pending predicate while appending the same kana.
+            let Ok(update) = postfix::advance(raw, state, rules, pending) else {
+                continue;
+            };
+            if let (Some(previous), Some(edit)) = (pending, update.replacement)
+                && (edit.common_bytes != previous.text().len() || edit.suffix() != body)
             {
                 continue;
             }
@@ -654,6 +665,7 @@ fn search(
                 text,
                 offset + body.len(),
                 t.next,
+                update.pending.as_ref(),
                 depth + 1,
                 max_depth,
                 seeds,
@@ -670,14 +682,15 @@ fn search(
             path.pop();
         }
     }
-    // Iterative deepening enforces shortest stroke count before any category
-    // preference, and stops once enough alternatives have been collected.
-    for depth in 1..=max_depth {
+    // Without a known bound, find the first representable depth. Every
+    // accepted stroke contributes at least one character.
+    for depth in 1..=bound.unwrap_or_else(|| text.chars().count()) {
         let mut visits = 0;
         walk(
             text,
             0,
             State::default(),
+            None,
             0,
             depth,
             seeds,
@@ -689,7 +702,7 @@ fn search(
             &mut visits,
         );
         truncated |= visits >= MAX_VISITS || found.len() >= 10_000;
-        if basic_only && !found.is_empty() {
+        if bound.is_none() && !found.is_empty() {
             break;
         }
         if found.len() >= 10_000 {
@@ -759,6 +772,66 @@ fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_replays(reading: &str, candidates: &[Candidate]) {
+        assert!(!candidates.is_empty(), "{reading}");
+        for candidate in candidates {
+            for postfix in [false, true] {
+                let mut session = crate::Session::<20>::new();
+                session.set_postfix(postfix);
+                let mut text = String::new();
+                for raw in candidate.strokes.split('/') {
+                    let event = session.process(raw).unwrap();
+                    assert_eq!(event.kind, crate::EventKind::Emit, "{reading} {raw}");
+                    assert!(event.output.operations().is_empty(), "{reading} {raw}");
+                    for _ in 0..event.erase_units {
+                        text.pop().unwrap();
+                    }
+                    let emitted = event.output.text.as_str();
+                    text.push_str(emitted);
+                    let units = emitted.chars().count() as u32;
+                    session.acknowledge(event.ticket.unwrap(), units).unwrap();
+                }
+                assert_eq!(text, reading, "{} postfix={postfix}", candidate.strokes);
+                assert!(!session.state().pending_sokuon());
+            }
+        }
+    }
+
+    #[test]
+    fn candidates_replay_with_commands_and_both_postfix_settings() {
+        for reading in [
+            "く",
+            "ぬ",
+            "つ",
+            "む",
+            "ぐ",
+            "つかう",
+            "かわいくない",
+            "ひきつぎできる",
+        ] {
+            let result = lookup(reading, &[], &RuleStore::new()).unwrap();
+            assert_replays(reading, &result.all);
+            assert_replays(reading, &result.basic_and_particle);
+        }
+    }
+
+    #[test]
+    fn exception_kana_are_searchable_without_a_basic_route() {
+        for (reading, stroke) in [("ゎ", "SKU-"), ("ゐ", "SKYA-"), ("ゑ", "SKYAU-")] {
+            let result = lookup(reading, &[], &RuleStore::new()).unwrap();
+            assert!(result.basic_and_particle.is_empty(), "{reading}");
+            assert!(
+                result
+                    .all
+                    .iter()
+                    .any(|c| c.strokes == stroke && c.segments[0].kind == Kind::Minor),
+                "{reading}"
+            );
+            assert_replays(reading, &result.all);
+        }
+    }
+
     #[test]
     fn shifted_thumb_input_has_reverse_routes() {
         let rules = RuleStore::new();
@@ -802,6 +875,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.all[0].strokes, "nt-t/I-SKntk/-tk");
+        assert_replays("とはいっても", &result.all);
+        assert_replays("とはいっても", &result.basic_and_particle);
         assert!(
             result.all.iter().any(|c| c.strokes == "nt-t/I-SKntk/-tk"),
             "{:?}",

@@ -897,8 +897,27 @@ fn command(raw: &str) -> Option<(&'static str, Key, Key)> {
     })
 }
 
-pub(crate) fn reserved_stroke(raw: &str) -> bool {
-    control(raw).is_some() || command(raw).is_some()
+fn empty(h: Hand<'_>) -> bool {
+    h.consonant.is_empty() && h.vowel.is_empty() && h.particle.is_empty()
+}
+
+fn input_mode_selector(s: &Stroke<'_>) -> Option<InputMode> {
+    let full = |h: Hand<'_>| h.consonant == "STKN" && h.vowel == "YIAU" && h.particle == "ntk";
+    if full(s.left) && full(s.right) && s.hash && s.star {
+        Some(InputMode::Both)
+    } else if full(s.left) && empty(s.right) && s.hash && !s.star {
+        Some(InputMode::Left)
+    } else if full(s.right) && empty(s.left) && s.star && !s.hash {
+        Some(InputMode::Right)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_text_stroke(raw: &str) -> bool {
+    control(raw).is_none()
+        && command(raw).is_none()
+        && Stroke::parse(raw).is_ok_and(|s| input_mode_selector(&s).is_none())
 }
 
 /// Translate a committed-state snapshot without changing it. Set
@@ -927,18 +946,8 @@ pub(crate) fn translate_observed(
     let s = Stroke::parse(raw)?;
     let mut next = state;
     let mut output = Output::new();
-    let full = |h: Hand<'_>| h.consonant == "STKN" && h.vowel == "YIAU" && h.particle == "ntk";
-    let empty = |h: Hand<'_>| h.consonant.is_empty() && h.vowel.is_empty() && h.particle.is_empty();
-    let selected = if full(s.left) && full(s.right) && s.hash && s.star {
-        Some(InputMode::Both)
-    } else if full(s.left) && empty(s.right) && s.hash && !s.star {
-        Some(InputMode::Left)
-    } else if full(s.right) && empty(s.left) && s.star && !s.hash {
-        Some(InputMode::Right)
-    } else {
-        None
-    };
-    if let Some(mode) = selected {
+    if let Some(mode) = input_mode_selector(&s) {
+        render::flush_pending(&mut output, &mut next)?;
         next.input_mode = mode;
         return Ok(Translation {
             output,
@@ -967,6 +976,9 @@ pub(crate) fn translate_observed(
     }
     next.input_mode = InputMode::Both;
     if let Some(request) = control(raw) {
+        if request == Request::ToggleTyping {
+            render::flush_pending(&mut output, &mut next)?;
+        }
         return Ok(Translation {
             output,
             next,
@@ -975,6 +987,13 @@ pub(crate) fn translate_observed(
         });
     }
     if include_commands && let Some((text, k1, k2)) = command(raw) {
+        // The pending small-tsu belongs to the preceding stroke, not to the
+        // command's canonical spelling or its UTF-8 segment.
+        if let Some(trace) = trace {
+            trace.push(0, text.len(), Kind::CommandLiteral, Context::Unknown, None)?;
+            trace.capture(&Text::of(text)?);
+        }
+        render::flush_pending(&mut output, &mut next)?;
         output.push_text(text)?;
         if k1 != Key::None {
             output.push_key(k1)?;
@@ -982,15 +1001,6 @@ pub(crate) fn translate_observed(
         if k2 != Key::None {
             output.push_key(k2)?;
         }
-        ime::mark(
-            &mut trace,
-            0,
-            output.text.as_str().len(),
-            Kind::CommandLiteral,
-            Context::Unknown,
-            None,
-        )?;
-        ime::capture(&mut trace, &output.text);
         // Command dictionary entries bypass typing conversion and vowel updates.
         next.context = Context::Unknown;
         return Ok(Translation {
@@ -1022,12 +1032,6 @@ pub(crate) fn translate_observed(
         &mut trace,
     )?;
     ime::capture(&mut trace, &output.text);
-    if raw == "#STKNYIAUntk-STKNYIAUntk*" {
-        output = Output::new();
-        if next.mode != Mode::Kana {
-            next.pending_sokuon = false;
-        }
-    }
     let dynamic = s.dynamic_particle();
     // STN without a vowel represents no kana. When its extra sound is a
     // terminal small-tsu, emit it now; ordinary trailing small-tsu still
@@ -1043,13 +1047,8 @@ pub(crate) fn translate_observed(
     // Empty formatting preserves context; real output carries its explicit
     // classification, as Plover's confirmed formatting actions do.
     render(&mut output, &mut next)?;
-    if terminal_stn_tsu && next.pending_sokuon {
-        output.push_text(if next.mode == Mode::Romaji {
-            "ltsu"
-        } else {
-            "Z"
-        })?;
-        next.pending_sokuon = false;
+    if terminal_stn_tsu {
+        render::flush_pending(&mut output, &mut next)?;
     }
     if !output.is_empty() {
         next.context = output.context;
@@ -1250,6 +1249,7 @@ fn one_hand(
         let request = if h.vowel == "U" {
             Request::Undo
         } else {
+            render::flush_pending(&mut output, &mut next)?;
             output.push_key(Key::Backspace)?;
             next.context = Context::Unknown;
             Request::Output
@@ -1484,13 +1484,8 @@ fn finish_one_hand(
     ime::capture(&mut trace, &output.text);
     let terminal = h.consonant == "STN" && h.vowel.is_empty() && h.particle == "tk";
     render(&mut output, &mut next)?;
-    if terminal && next.pending_sokuon {
-        output.push_text(if next.mode == Mode::Romaji {
-            "ltsu"
-        } else {
-            "Z"
-        })?;
-        next.pending_sokuon = false;
+    if terminal {
+        render::flush_pending(&mut output, &mut next)?;
     }
     if !output.is_empty() {
         next.context = output.context;

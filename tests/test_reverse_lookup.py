@@ -13,6 +13,8 @@ class ReverseLookupTests(unittest.TestCase):
         self.assertTrue(all(isinstance(candidate, tuple) and candidate for candidate in phrase))
         self.assertTrue(all(all("/" not in stroke for stroke in candidate) for candidate in phrase))
 
+    def test_reverse_lookup_keeps_candidates_without_a_basic_spelling(self):
+        self.assertIn(("SKYA-",), reverse_lookup("ゐ"))
 
     def test_reverse_lookup_rejects_non_hiragana(self):
         self.assertEqual(reverse_lookup("hello"), [])

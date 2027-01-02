@@ -117,6 +117,16 @@ class ParticleTests(unittest.TestCase):
         self.make_engine()
         self.assertEqual(self.stroke("TKA-NA*", "KA-", "AU-*"), "はなすかおもう")
 
+    def test_explicit_continuative_survives_a_following_verb_and_undo(self):
+        for verb in ("TNIA-*", "tk-*"):
+            with self.subTest(verb=verb):
+                self.make_engine()
+                self.assertEqual(self.stroke("TKIntk-K", "TUntk-KN", verb), "ひきつぎできる")
+                self.assertEqual(self.stroke("-k*"), "ひきつぎできます")
+                self.assertEqual(self.stroke("-U", "-U"), "ひきつぎ")
+        self.make_engine()
+        self.assertEqual(self.stroke("TKI-K", "TU-KN", "TNIA-*"), "ひきついでできる")
+
     def test_postfix_romaji_counts_host_kana_and_restores_the_old_suffix(self):
         native.is_typing_mode = True
         sent, erased = [], []
@@ -219,15 +229,18 @@ class ParticleTests(unittest.TestCase):
     def test_left_symbol_key_is_the_one_hand_abbreviation_key(self):
         self.assertEqual(self.stroke("#STKNYIAUntk-", "#-", "#n-", "#KAUntk-"), "しないことは")
 
-    def test_one_hand_romaji_keeps_pending_sokuon_across_switch(self):
+    def test_one_hand_switch_flushes_pending_sokuon_and_undo_keeps_hand(self):
         native.is_typing_mode = True
         self.assertEqual(self.stroke("#STKNYIAUntk-", "KAtk-"), "ka")
-        self.assertEqual(self.stroke("-STKNYIAUntk*", "-KA"), "kakka")
-        erased = []
-        self.adapter.output.output = self.adapter.output.output._replace(send_backspaces=erased.append)
-        self.stroke("#STKNYIAUntk-STKNYIAUntk*", "-U", "TA-")
-        self.assertEqual(erased, [2])
-        self.assertEqual(self.translator.get_state().translations[-1]._mejiro_body, "った")
+        self.assertEqual(self.stroke("-STKNYIAUntk*"), "kaltsu")
+        self.assertEqual(self.stroke("-KA"), "kaltsuka")
+        sent, erased = [], []
+        self.adapter.output.output = self.adapter.output.output._replace(
+            send_string=sent.append, send_backspaces=erased.append)
+        self.stroke("-U*", "-U*", "-TA")
+        self.assertEqual(erased, [1, 1])
+        self.assertEqual(sent, ["tta"])
+        self.assertEqual(self.translator.get_state().translations[-1]._mejiro_state.vowel >> 4, 2)
 
     def test_stn_without_vowel_keeps_only_extra_sound(self):
         for raw, expected in (("STN-", ""), ("STNtk-", "っ"),
@@ -423,6 +436,28 @@ class ParticleTests(unittest.TestCase):
         self.assertEqual(self.stroke("n-*", "#-"), "しているしている")
         self.assertFalse(any(recording.macro_values.values()))
 
+    def test_repeater_flushes_pending_sokuon_before_replaying_resolved_text(self):
+        for mode, ka, tsu, ta in ((0, "ka", "ltsu", "ta"), (1, "t", "Z", "q")):
+            for delay in (0, 2):
+                with self.subTest(mode=mode, delay=delay):
+                    self.make_engine()
+                    self.adapter.stroke_delay = delay
+                    native.is_typing_mode = True
+                    native.typing_mode = mode
+                    self.assertEqual(self.stroke("KAtk-", "#-"), ka + tsu + ka)
+                    repeated = self.translator.get_state().translations[-1]
+                    self.assertEqual(repeated._mejiro_body, "っか")
+                    self.assertFalse(repeated._mejiro_state.pending_sokuon)
+                    self.assertEqual(self.stroke("#-", "TA-", "#-*"), ka + (tsu + ka) * 2 + ta)
+
+    def test_undo_repeat_restores_pending_sokuon(self):
+        native.is_typing_mode = True
+        sent, erased = [], []
+        self.adapter.output.output = self.adapter.output.output._replace(
+            send_string=sent.append, send_backspaces=erased.append)
+        self.stroke("KAtk-", "#-", "-U", "TA-")
+        self.assertEqual(erased, [2])
+        self.assertEqual("".join(sent), "kaltsukatta")
 
     def test_native_pending_sokuon_undo(self):
         native.is_typing_mode = True
@@ -439,6 +474,37 @@ class ParticleTests(unittest.TestCase):
         self.stroke("-U", "TA-")
         self.assertEqual(erased, [2])
         self.assertEqual(self.translator.get_state().translations[-1]._mejiro_body, "った")
+
+    def test_typing_toggle_flushes_pending_sokuon_before_switching(self):
+        for mode, ka, tsu in ((0, "ka", "ltsu"), (1, "t", "Z")):
+            for delay in (0, 2):
+                with self.subTest(mode=mode, delay=delay):
+                    self.make_engine()
+                    self.adapter.stroke_delay = delay
+                    native.is_typing_mode = True
+                    native.typing_mode = mode
+                    self.assertEqual(self.stroke("KAtk-", "#-*"), ka + tsu)
+                    toggle = self.translator.get_state().translations[-1]
+                    self.assertEqual(toggle._mejiro_body, "っ")
+                    self.assertFalse(toggle._mejiro_state.pending_sokuon)
+                    self.assertFalse(native.is_typing_mode)
+                    sent, erased = [], []
+                    self.adapter.output.output = self.adapter.output.output._replace(
+                        send_string=sent.append, send_backspaces=erased.append)
+                    self.stroke("-U")
+                    self.assertEqual(erased, [1])
+                    self.assertFalse(native.is_typing_mode)
+                    self.assertFalse(self.translator.get_state().translations[-1]._mejiro_state.pending_sokuon)
+                    self.stroke("TA-", "#-*")
+                    self.assertEqual(sent, ["た"])
+
+    def test_romaji_user_dictionary_keeps_literal_n_and_q(self):
+        native.is_typing_mode = True
+        native.USERS_MAP["KA"] = "QMKとNISA"
+        try:
+            self.assertEqual(self.stroke("KA"), "QMKtoNISA")
+        finally:
+            del native.USERS_MAP["KA"]
 
     def test_romaji_undo_counts_kana_not_sent_keys(self):
         native.is_typing_mode = True

@@ -961,10 +961,14 @@ impl Pending {
             }
             Head::Negative(v) => adjective(before, false, form, suffix, v.progression()),
             Head::Modal(v, modal) => modal_edit(before, v, modal, form, suffix),
-            Head::AdjectiveTe(kind) | Head::Adjective(kind) => {
-                adjective(before, false, form, suffix, kind)
+            Head::AdjectiveTe(kind) | Head::Adjective(kind) | Head::PoliteAdjective(kind) => {
+                let polite = matches!(self.head, Head::PoliteAdjective(_));
+                let (text, next, offset, _) = adjective(before, polite, form, suffix, kind)?;
+                // Preserve a lexical adjective through しい → しく,
+                // including a return from しくて or しいです.
+                let root = self.root && matches!((form, suffix), (4, "" | "ます") | (6, "て"));
+                Some((text, next, offset, root))
             }
-            Head::PoliteAdjective(kind) => adjective(before, true, form, suffix, kind),
             Head::Polite(PoliteForm::Past | PoliteForm::NegativePast, _)
             | Head::Copula(Copula::PolitePast | Copula::PoliteNegativePast)
                 if matches!((form, suffix), (6, "た") | (4, "ます" | "ました")) =>

@@ -41,9 +41,20 @@ pub fn render(output: &mut Output, state: &mut State) -> Result<()> {
     state.pending_sokuon = pending;
     Ok(())
 }
+/// Finish the previous stroke without rendering the following command as kana.
+pub(crate) fn flush_pending(output: &mut Output, state: &mut State) -> Result<()> {
+    flush_sokuon(state.mode, &mut state.pending_sokuon, output)
+}
+
 fn flush_sokuon(mode: Mode, pending: &mut bool, output: &mut Output) -> Result<()> {
     if *pending {
-        output.push_text(if mode == Mode::Romaji { "ltsu" } else { "Z" })?;
+        output.push_text(match mode {
+            Mode::Romaji => "ltsu",
+            Mode::Jis => "Z",
+            // Hosts may preview just this stroke in Kana using a copy of a
+            // typing state. They account for the prior kana separately.
+            Mode::Kana => "",
+        })?;
         *pending = false;
     }
     Ok(())
@@ -71,8 +82,23 @@ fn render_text(text: &str, mode: Mode, pending: &mut bool, out: &mut Output) -> 
         }
         return Ok(());
     }
+    // The romaji table uses N and Q as internal markers for ん and っ.
+    // Keep literal letters out of that pass, including its lookahead.
+    let text = working.as_str();
+    let mut start = 0;
+    for (i, literal) in text.match_indices(['N', 'Q']) {
+        render_romaji(&text[start..i], out)?;
+        out.push_text(literal)?;
+        start = i + literal.len();
+    }
+    render_romaji(&text[start..], out)
+}
+
+fn render_romaji(mut rest: &str, out: &mut Output) -> Result<()> {
+    if rest.is_empty() {
+        return Ok(());
+    }
     let mut raw: Text = Text::new();
-    let mut rest = working.as_str();
     while !rest.is_empty() {
         let mut chars = rest.char_indices();
         let (_, first) = chars.next().unwrap();

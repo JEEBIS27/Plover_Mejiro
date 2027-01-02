@@ -288,7 +288,7 @@ impl Pending {
             return None;
         }
         let verb = match &self.head {
-            Head::Verb(verb) | Head::Renyou(Some(verb)) => verb,
+            Head::Verb(verb) => verb,
             Head::Passive { original, .. } => original,
             _ => return None,
         };
@@ -673,23 +673,42 @@ impl Pending {
             | Head::Renyou(Some(v)) => Some(v),
             _ => None,
         };
-        if (verb.class, verb.lemma.as_str()) == (Suru, "する") {
+        // A lexical continuative is an explicit spelling, even before する.
+        // Keep auxiliary stems and the linking し in 〜たりし editable.
+        let suru = (verb.class, verb.lemma.as_str()) == (Suru, "する");
+        let keep_renyou = match self.head {
+            Head::Renyou(Some(v)) => {
+                v.layer == Layer::Lexical && (v.class, v.lemma.as_str()) != (Suru, "する")
+            }
+            // Explicit 〜く starts a new する predicate. Derived 〜たく
+            // and negative 〜なく still take their own adjective endings.
+            Head::Adjective(_) => suru && self.root && before.ends_with('く'),
+            _ => false,
+        };
+        if !keep_renyou && suru {
             return Some((
                 self.attach_form(form, suffix)?,
                 Rewrite::Inflect { form: form as u8 },
             ));
         }
         let first = active.and_then(|verb| verb.inflect(4, ""));
-        let connection = Connection::for_verb(
-            raw,
-            verb.class,
-            verb.lemma.as_str(),
-            first.as_ref().map(Word::as_str),
-            matches!(
-                self.head,
-                Head::Te | Head::VerbTe(_) | Head::AdjectiveTe(_) | Head::ProgressiveTe(_)
-            ),
-        );
+        let connection = if keep_renyou && !phonetic {
+            if ime::is_independent_predicate(raw, verb.class, verb.lemma.as_str()) {
+                return None;
+            }
+            Connection::Renyou
+        } else {
+            Connection::for_verb(
+                raw,
+                verb.class,
+                verb.lemma.as_str(),
+                first.as_ref().map(Word::as_str),
+                matches!(
+                    self.head,
+                    Head::Te | Head::VerbTe(_) | Head::AdjectiveTe(_) | Head::ProgressiveTe(_)
+                ),
+            )
+        };
         if (phonetic || matches!(self.head, Head::PhoneticVerb(_)))
             && connection != Connection::Renyou
         {
@@ -723,7 +742,7 @@ impl Pending {
                 Connection::Te | Connection::TeAuxiliary,
                 Head::Te | Head::VerbTe(_) | Head::AdjectiveTe(_) | Head::ProgressiveTe(_),
             )
-            | (Connection::Renyou, Head::Renyou(_)) => word(&[before])?,
+            | (Connection::Renyou, Head::Renyou(_) | Head::Adjective(_)) => word(&[before])?,
             (Connection::Te | Connection::TeAuxiliary, _) => active?.inflect(6, "て")?,
             (Connection::Renyou, _) => first?,
             (Connection::Honorific, Head::Verb(base))
@@ -901,6 +920,10 @@ pub fn advance_analyzed(
         Some(Head::Frame(frame, inner))
     } else if let Some(form) = adjective {
         active_start = segment.start;
+        root = matches!(
+            form,
+            AdjectiveEnding::Plain | AdjectiveEnding::Continuative | AdjectiveEnding::Te
+        );
         adjective_head(form)
     } else if let Some(previous) = previous
         && let Some(((modified, next, offset, is_root), rewrite)) = if segment.kind
@@ -1003,6 +1026,37 @@ mod registered_tests {
     use super::advance;
     use crate::{RuleStore, State, tables::VERB_MAP, translate};
     use std::format;
+
+    #[test]
+    fn every_registered_verb_preserves_explicit_continuatives() {
+        let rules = RuleStore::default();
+        let state = State::default();
+        let verify = |first: &str, second: &str| {
+            let t = translate(first, state, true).unwrap();
+            let pending = advance(first, state, &rules, None).unwrap().pending;
+            let update = advance(second, t.next, &rules, pending.as_ref()).unwrap();
+            if let Some(edit) = update.replacement {
+                let expected = translate(second, t.next, true).unwrap();
+                assert_eq!(
+                    edit.common_bytes,
+                    t.output.text.as_str().len(),
+                    "{first}/{second}"
+                );
+                assert_eq!(
+                    edit.suffix(),
+                    expected.output.text.as_str(),
+                    "{first}/{second}"
+                );
+            }
+        };
+        for &(key, _) in VERB_MAP {
+            let (left, right) = key.split_once('-').unwrap();
+            let renyou = format!("{left}ntk-{right}*");
+            verify(&renyou, "TNIA-*");
+            verify(&renyou, "-k*");
+            verify("TKIntk-KNU*", &format!("{key}*"));
+        }
+    }
 
     #[test]
     fn past_then_polite_preserves_the_ta_or_da_of_every_registered_verb() {

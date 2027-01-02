@@ -15,7 +15,7 @@ pub struct Event {
     /// Backspaces to send before the edit, in the host’s deletion units.
     pub erase_units: u32,
     pub ticket: Option<u64>,
-    /// Kana units in a rewrite’s inserted suffix, used for its undo receipt.
+    /// Kana units in a rewrite's inserted suffix or a small-tsu emitted on toggle.
     pub inserted_units: Option<u8>,
 }
 #[derive(Clone, Copy)]
@@ -147,20 +147,23 @@ impl<const H: usize> Session<H> {
     }
     fn finish_sokuon(&self, output: &mut Output, next: &mut State) -> Result<()> {
         if self.eager_romaji_sokuon && next.mode == Mode::Romaji && next.pending_sokuon {
-            output.push_text("ltsu")?;
-            next.pending_sokuon = false;
+            render::flush_pending(output, next)?;
         }
         Ok(())
     }
     pub fn history_len(&self) -> usize {
         self.len
     }
-    /// Select the typing-game mode. Toggling typing uses this selection.
+    /// Select the typing-game mode. If a small-tsu is pending, toggle out
+    /// with #-* first so it can be emitted in the original mode.
     pub fn set_typing_mode(&mut self, mode: Mode) -> Result<()> {
         if mode == Mode::Kana {
             return Err(Error::InvalidState);
         }
         if self.typing_mode != mode {
+            if self.state.pending_sokuon {
+                return Err(Error::InvalidState);
+            }
             self.break_postfix();
         }
         self.typing_mode = mode;
@@ -350,6 +353,11 @@ impl<const H: usize> Session<H> {
                     (EventKind::Undo, entry.output)
                 };
                 self.state = entry.before;
+                // Undo preserves the selected output mode. A pending consonant
+                // in the old mode cannot be restored into a different one.
+                if self.state.mode != mode {
+                    self.state.pending_sokuon = false;
+                }
                 self.state.mode = mode;
                 self.state.input_mode = input_mode;
                 self.len -= 1;
@@ -366,18 +374,31 @@ impl<const H: usize> Session<H> {
                 if self.len == 0 {
                     return Ok(control);
                 }
-                let output = self.history[(self.start + self.len - 1) % H].output;
+                let saved = &self.history[(self.start + self.len - 1) % H].output;
                 let mut next = self.state;
-                next.context = output.context;
+                let mut output = Output::new();
+                render::flush_pending(&mut output, &mut next)?;
+                output.append(saved)?;
+                output.context = saved.context;
+                next.context = saved.context;
                 self.emit(output, next, None)
             }
             Request::ToggleTyping => {
-                self.break_postfix();
-                self.state.mode = if self.state.mode == Mode::Kana {
+                let mut next = t.next;
+                next.mode = if self.state.mode == Mode::Kana {
                     self.typing_mode
                 } else {
                     Mode::Kana
                 };
+                if !t.output.is_empty() {
+                    // The toggle itself has no history. The emitted small-tsu
+                    // is one kana even when its spelling is four ASCII bytes.
+                    let mut event = self.emit(t.output, next, None)?;
+                    event.inserted_units = Some(1);
+                    return Ok(event);
+                }
+                self.break_postfix();
+                self.state = next;
                 Ok(control)
             }
             Request::ToggleRecording(_) | Request::StopRecording | Request::Replay(_) => {

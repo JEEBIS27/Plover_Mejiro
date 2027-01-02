@@ -100,8 +100,7 @@ impl RuleStore {
         }
         match kind {
             RuleKind::User => {
-                Stroke::parse(key)?;
-                if crate::rules::reserved_stroke(key) {
+                if !crate::rules::is_text_stroke(key) {
                     return Err(Error::InvalidStroke);
                 }
             }
